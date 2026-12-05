@@ -80,6 +80,19 @@ const char* T(const char* zh) {
     for (auto& kv : g_i18n) if (kv.first == zh) return kv.second.c_str();
     return zh;
 }
+
+// --- 内容本地化（2026-12-05）：技能/被动/疾病/变异的名字与描述走 catalog 的 en 字段，按 g_lang 选 ---
+static const char* cname(const CatalogItem* it) { return (g_lang && it->en[0]) ? it->en : it->zh; }
+static const char* cname_id(const char* id) {
+    const CatalogItem* it = catalog_find(id);
+    return it ? cname(it) : id;
+}
+static const char* cdesc(const CatalogItem* it) { return (g_lang && it->en_desc[0]) ? it->en_desc : it->desc; }
+static const char* cdesc2(const CatalogItem* it) { return (g_lang && it->en_desc2[0]) ? it->en_desc2 : it->desc2; }
+static const char* cclass(int c) {
+    const char* en = catalog_class_en(c);
+    return (g_lang && en[0]) ? en : catalog_class_zh(c);
+}
 extern int current_drawer_key();   // probe.cpp：当前抽屉打开的猫 key（0 = 无）
 
 // imgui_impl_win32.h 把 WndProcHandler 的声明放在 #if 0 里，要求使用方自己在 .cpp 里前置声明。
@@ -963,7 +976,7 @@ static void pk_import_menu() {
             for (int c = 0; c < catalog_class_count(); c++) {
                 const std::vector<std::string>* pool = catalog_class_pool(c, true);
                 if (!pool || pool->empty()) continue;
-                if (ImGui::MenuItem(catalog_class_zh(c))) pk_open_import(catalog_class_zh(c), *pool);
+                if (ImGui::MenuItem(cclass(c))) pk_open_import(cclass(c), *pool);
             }
             ImGui::EndMenu();
         }
@@ -974,7 +987,7 @@ static void pk_import_menu() {
             for (int c = 0; c < catalog_class_count(); c++) {
                 const std::vector<std::string>* pool = catalog_class_pool(c, false);
                 if (!pool || pool->empty()) continue;
-                std::string nm = std::string(catalog_class_zh(c)) + T(" 被动");
+                std::string nm = std::string(cclass(c)) + (g_lang ? " Passives" : T(" 被动"));
                 if (ImGui::MenuItem(nm.c_str())) pk_open_import(nm.c_str(), *pool);
             }
             ImGui::EndMenu();
@@ -1119,7 +1132,7 @@ static void draw_set_picker() {
         ImGui::NewLine();
         ImGui::TextUnformatted(T("职业")); ImGui::SameLine();
         for (int c = 0; c < catalog_class_count() && c < 32; c++) {
-            ImGui::Checkbox(catalog_class_zh(c), &g_pkClass[c]);
+            ImGui::Checkbox(cclass(c), &g_pkClass[c]);
             if (c % 7 == 6) ImGui::NewLine(); else ImGui::SameLine();
         }
     }
@@ -1130,12 +1143,18 @@ static void draw_set_picker() {
     auto pass = [&](const CatalogItem& it) {
         if ((g_pkMode == 1) != (strcmp(it.kind, "mut") == 0)) return false;
         if (!g_pkKind[kind_idx(it.kind)]) return false;
-        if (anyClass && (!strcmp(it.kind, "act") || !strcmp(it.kind, "pas"))) {
+        if (anyClass) {
+            // 勾了职业 = 只看这些职业的技能；疾病/变异没有职业归属，不显示（2026-12-05 带鱼要求）
+            if (strcmp(it.kind, "act") && strcmp(it.kind, "pas")) return false;
             bool hit = false;
             for (int c = 0; c < catalog_class_count() && c < 32 && !hit; c++) {
                 if (!g_pkClass[c]) continue;
                 const std::vector<std::string>* pool = catalog_class_pool(c, !strcmp(it.kind, "act"));
-                if (pool) for (auto& m : *pool) if (m == it.id) { hit = true; break; }
+                if (!pool) continue;
+                // 池里是裸 id（"HogRush"），item.id 带前缀（"act:HogRush"）——必须去前缀再比（2026-12-05 修）
+                const char* colon = strchr(it.id, ':');
+                const char* bare = colon ? colon + 1 : it.id;
+                for (auto& m : *pool) if (m == bare) { hit = true; break; }
             }
             if (!hit) return false;
         }
@@ -1205,7 +1224,7 @@ static void draw_set_picker() {
                 lY0.push_back(ImGui::GetItemRectMin().y);
                 lY1.push_back(ImGui::GetItemRectMax().y);
                 ImGui::SameLine();
-                ImGui::TextUnformatted(catalog_zh(it.id));
+                ImGui::TextUnformatted(cname(&it));
                 ImGui::TableSetColumnIndex(1);
                 ImGui::TextUnformatted(it.kind);
                 ImGui::TableSetColumnIndex(2);
@@ -1298,7 +1317,7 @@ static void draw_set_picker() {
                     g_pkRightSel.erase(it.id);
                 }
                 ImGui::SameLine();
-                ImGui::TextUnformatted(catalog_zh(it.id));
+                ImGui::TextUnformatted(cname(&it));
                 ImGui::TableSetColumnIndex(1);
                 ImGui::TextUnformatted(it.kind);
                 ImGui::TableSetColumnIndex(2);
@@ -1351,25 +1370,26 @@ static void draw_set_picker() {
             if (it) {
                 if (!strcmp(it->kind, "mut")) {
                     // 变异：正常突变 / 先天缺陷 + 效果
-                    ImGui::Text("%s  [%s]", it->zh, it->part);
+                    ImGui::Text("%s  [%s]", cname(it), it->part);
                     ImGui::TextDisabled(it->defect ? T("先天缺陷") : T("正常突变"));
                     ImGui::Separator();
-                    if (it->desc[0]) {
+                    if (it->desc[0] || it->en_desc[0]) {
                         ImGui::PushTextWrapPos(440);
-                        ImGui::TextUnformatted(it->desc);
+                        ImGui::TextUnformatted(cdesc(it));
                         ImGui::PopTextWrapPos();
                     }
                 } else {
-                    ImGui::Text("%s  [%s%s%s]", it->zh, it->kind, it->cls[0] ? " · " : "", it->cls);
+                    ImGui::Text("%s  [%s%s%s]", cname(it), it->kind, it->cls[0] ? " · " : "", it->cls);
                     ImGui::Separator();
                     ImGui::PushTextWrapPos(440);
                     bool isDis = !strcmp(it->kind, "dis");
                     if (!isDis) ImGui::TextUnformatted("Lv.1：");
-                    ImGui::TextUnformatted(it->desc[0] ? it->desc : T("（无）"));
-                    if (!isDis && it->desc2[0]) {
+                    const char* d = cdesc(it);
+                    ImGui::TextUnformatted(d[0] ? d : T("（无）"));
+                    if (!isDis && (it->desc2[0] || it->en_desc2[0])) {
                         ImGui::Spacing();
                         ImGui::TextUnformatted("Lv.2：");
-                        ImGui::TextUnformatted(it->desc2);
+                        ImGui::TextUnformatted(cdesc2(it));
                     }
                     ImGui::PopTextWrapPos();
                 }
@@ -1524,7 +1544,7 @@ static void draw_conds_panel() {
                         else u.picks.erase(std::remove(u.picks.begin(), u.picks.end(), name), u.picks.end());
                     }
                     ImGui::SameLine();
-                    ImGui::TextUnformatted(u.enumKind == 3 ? catalog_zh(name.c_str()) : name.c_str());
+                    ImGui::TextUnformatted(u.enumKind == 3 ? cname_id(name.c_str()) : name.c_str());
                     ImGui::PopID();
                 }
             } else if (u.enumKind == 4 || u.enumKind == 7) {
@@ -1559,7 +1579,7 @@ static void draw_conds_panel() {
                         ImGui::SetNextItemWidth(150);
                         ImGui::DragFloat("##w", &u.picks_w[k], 0.5f, -9999.0f, 9999.0f, "%.1f");
                         ImGui::SameLine();
-                        ImGui::TextUnformatted(u.enumKind == 7 ? catalog_zh((*mems)[k].c_str()) : (*mems)[k].c_str());
+                        ImGui::TextUnformatted(u.enumKind == 7 ? cname_id((*mems)[k].c_str()) : (*mems)[k].c_str());
                         ImGui::PopID();
                     }
                     if (mems->empty()) ImGui::TextDisabled(T("（空集合）"));
@@ -1771,7 +1791,9 @@ static void draw_results_table() {
                     ImGui::TableNextColumn(); ImGui::TextUnformatted(age_stage_name(fr.age_stage));
                 }
                 if (showAgeDays) {
-                    ImGui::TableNextColumn(); ImGui::Text("%d", fr.age_days);
+                    ImGui::TableNextColumn();
+                    if (fr.age_days >= 0) ImGui::Text("%d", fr.age_days);
+                    else ImGui::TextUnformatted("-");
                 }
                 if (showLibido) {
                     ImGui::TableNextColumn(); ImGui::Text("%.2f", fr.libido);

@@ -23,6 +23,7 @@ constexpr uintptr_t Cat_Libido    = 0xBB8;  // double 0..1
 constexpr uintptr_t Cat_Sexuality = 0xBC0;  // double 0..1
 constexpr uintptr_t Cat_Aggression= 0xBE8;  // double 0..1
 constexpr uintptr_t Cat_AgeStage  = 0xC34;  // int32 0/1/2
+constexpr uintptr_t Cat_Birthday  = 0xC38;  // int64 出生日（游戏日）：age = current_day - birthday（2026-12-05 实测）
 // 2026-12-04：真实变异在身体部件条目组（mewgenics-mutation.md，2026-11-29 定位；1.2 复验）
 constexpr uintptr_t Cat_MutGroup  = 0x78;   // 14 个条目
 constexpr uintptr_t Mut_Stride    = 0x54;
@@ -83,6 +84,7 @@ void read_cat(const void* cat, CatInfo& out) {
     rd(cat, off_cat::Cat_Aggression, out.aggression);
     rd(cat, off_cat::Cat_Coi, out.coi);
     rd(cat, off_cat::Cat_AgeStage, out.age_stage);
+    rd(cat, off_cat::Cat_Birthday, out.birthday_day);
     for (int i = 0; i < 5; ++i)
         read_string((const char*)cat + off_cat::Cat_Equip + i * off_cat::Equip_Size + off_cat::Equip_Name,
                     out.equip[i], sizeof(out.equip[i]));

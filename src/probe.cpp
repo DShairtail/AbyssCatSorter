@@ -3361,6 +3361,7 @@ static void rebuild_house_view() {
         if (cn != lastCn) { logf("catalog: loaded n=%d", cn); lastCn = cn; }
         if (cn > 0) sets_init();
     }
+    long long curDay = game1 ? *(long long*)((char*)game1 + 0x580) : -1;   // 当前游戏日（年龄 = day - birthday）
     __try {
         for (int i = 0; i < g_hcCount && n < HOUSE_VIEW_MAX; i++) {
             void* hc = g_hcAddrs[i];
@@ -3370,7 +3371,8 @@ static void rebuild_house_view() {
             memset(&r, 0, sizeof(r));
             r.key = key;
             r.alive = is_dead_key(key) ? 0 : 1;
-            r.age_days = age_of_key(key);
+            r.age_days = -1;   // -1 = 未知；有 CatData 生日时填（游戏抽屉显示 = day - birthday）
+            r.age_stage = -1;  // -1 = 未知
             void* cat = nullptr;
             if (catMap) cat = ((void* (*)(void*, unsigned long long))(base + 0xDC110))(catMap, (unsigned long long)key);
             // 2026-12-04：抽屉快照优先（30 秒内）——游戏刚为抽屉填充过的 CatData 比 CatMap 里的副本新；
@@ -3382,7 +3384,14 @@ static void rebuild_house_view() {
                 else mc::read_cat(cat, ci);
                 strncpy_s(r.name, ci.name, _TRUNCATE);
                 r.level = ci.level;
-                r.age_stage = ci.age_stage;
+                // 年龄 = 当前游戏日 - 生日（CatData+0xC38）；游戏抽屉直接显示这个值（Yennefer 149-147=2 显示 2 岁）
+                if (curDay > 0 && ci.birthday_day > 0 && ci.birthday_day <= curDay) {
+                    int raw_days = (int)(curDay - ci.birthday_day);
+                    r.age_days = raw_days;
+                    r.age_stage = (raw_days <= 1) ? 0 : (ci.age_stage == 2 ? 2 : 1);   // 1 岁=幼；老=游戏随机状态
+                } else {
+                    r.age_stage = ci.age_stage;   // 无生日数据：退回游戏状态字段
+                }
                 for (int k = 0; k < 7; k++) r.stats[k] = ci.stats[k];
                 for (int k = 0; k < 7; k++) r.base[k] = ci.base[k];
                 r.libido = ci.libido; r.sexuality = ci.sexuality;

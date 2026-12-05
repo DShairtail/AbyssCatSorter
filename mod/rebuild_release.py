@@ -1,11 +1,15 @@
 import os
 import shutil
+import sys
 import zipfile
+
+# 版本号：命令行第一个参数，默认 0.1（2026-12-05 加，避免每次升版本改脚本）
+VERSION = sys.argv[1] if len(sys.argv) > 1 else '0.1'
 
 MOD = r'E:\dsh\common_work\mewgenics\mod\AbyssCatSorter'
 SRC = os.path.join(MOD, 'AbyssCatSorter')
 PROBE = r'E:\dsh\common_work\mewgenics\code\probe'
-OUT = os.path.join(MOD, 'release', 'AbyssCatSorter-0.1')
+OUT = os.path.join(MOD, 'release', f'AbyssCatSorter-{VERSION}')
 MAIN = os.path.join(OUT, 'AbyssCatSorter')
 
 py_exe = os.path.join(SRC, 'tools', 'python', 'python.exe')
@@ -42,7 +46,7 @@ for f in ['QuickStart.txt', 'QuickStart_EN.txt']:
     shutil.copy(os.path.join(SRC, f), os.path.join(OUT, f))
 
 # zip
-zip_path = os.path.join(MOD, 'release', 'AbyssCatSorter-0.1.zip')
+zip_path = os.path.join(MOD, 'release', f'AbyssCatSorter-{VERSION}.zip')
 if os.path.exists(zip_path):
     os.remove(zip_path)
 with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:

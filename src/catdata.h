@@ -27,7 +27,8 @@ struct CatInfo {
     double sexuality = 0;     // +0xBC0 0..1（<0.1 straight / >0.9 gay）
     double aggression = 0;    // +0xBE8 0..1
     double coi = 0;           // +0xC50 0..1（近亲系数）
-    int    age_stage = 0;     // +0xC34 0=幼 1=成 2=老
+    int    age_stage = 0;     // +0xC34 0=幼 1=成 2=老（老 = 游戏随机赋予的状态）
+    int64_t birthday_day = 0; // +0xC38 出生日（游戏日）；age = current_day - birthday_day
 };
 
 // Character 里的 CatData* 不是静态偏移，而是第一次见到单位时扫描发现。

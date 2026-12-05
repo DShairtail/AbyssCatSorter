@@ -17,7 +17,7 @@ struct HouseViewRow {
     char act[10][48];         // 主动技能（run/house_abilities.json，离线从存档导出；全量 10 个）
     char dis[2][48];          // 疾病
     int  level;
-    int  age_stage;           // 0 幼 / 1 成 / 2 老
+    int  age_stage;           // 0 幼（年龄=1）/ 1 成 / 2 老（游戏每猫随机赋予的状态）
     int  stats[7];            // str dex con int spd cha lck（base + lvl + inj）
     int  base[7];             // 原始属性（+0x6F0，不含成长/伤残/变异/装备）
     double libido;
@@ -26,7 +26,7 @@ struct HouseViewRow {
     double coi;
     int  has_data;            // 1 = CatData 读到；0 = 只有 HouseCat 表信息
     int  alive;               // 1 活；0 = 在 run/house_dead_keys.txt（存档 flags.dead）里
-    int  age_days;            // 天数（run/house_age_keys.txt，存档导出；0 = 无数据）
+    int  age_days;            // 显示年龄（= 存档天数 + 1，1-based；游戏抽屉同值）；0 = 无数据
 };
 
 #define HOUSE_VIEW_MAX 1024

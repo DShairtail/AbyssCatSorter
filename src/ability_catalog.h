@@ -6,12 +6,15 @@
 struct CatalogItem {
     char id[64];
     char zh[160];
+    char en[160];     // 英文名（2026-12-05，游戏本地化 en）
     char kind[8];    // act / pas / dis / mut
     char cls[32];    // 首个职业 id；疾病/变异为空
     char part[16];   // 变异：部位；其他空
     int  num;        // 变异：数字 id；其他 0
     char desc[1024];  // 描述性文本（已去零宽字符）
     char desc2[1024]; // 升级后描述（技能 {id}2 / 被动 "2" 子块；无则空）
+    char en_desc[1024];  // 英文描述
+    char en_desc2[1024]; // 英文升级后描述
     int  defect;      // 1 = 先天缺陷（tag birth_defect / passive_pools.birth_defects）
 };
 
@@ -39,5 +42,6 @@ int catalog_ensure_loaded();
 int catalog_class_count();
 const char* catalog_class_id(int i);
 const char* catalog_class_zh(int i);
+const char* catalog_class_en(int i);
 // actives=true 取 ability_pool，否则 passive_pool；i 越界返回 nullptr。
 const std::vector<std::string>* catalog_class_pool(int i, bool actives);

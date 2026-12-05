@@ -19,6 +19,7 @@ std::unordered_map<std::string, int> g_index;
 std::unordered_map<std::string, int> g_mutIndex;   // part:num → items 下标（变异专用）
 std::vector<std::string> g_classIds;
 std::vector<std::string> g_classZh;
+std::vector<std::string> g_classEn;
 std::vector<std::vector<std::string>> g_classAct;
 std::vector<std::vector<std::string>> g_classPas;
 DWORD g_stamp = 0;
@@ -63,7 +64,7 @@ int catalog_load(const char* path) {
     std::vector<CatalogItem> items;
     std::unordered_map<std::string, int> index;
     std::unordered_map<std::string, int> mutIndex;
-    std::vector<std::string> classIds, classZh;
+    std::vector<std::string> classIds, classZh, classEn;
     std::vector<std::vector<std::string>> classAct, classPas;
 
     if (const JVal* cls = root.get("classes")) {
@@ -71,6 +72,7 @@ int catalog_load(const char* path) {
             const JVal& c = cls->at(i);
             classIds.emplace_back(c.str("id", ""));
             classZh.emplace_back(c.str("zh", ""));
+            classEn.emplace_back(c.str("en", ""));
             std::vector<std::string> ap, pp;
             if (const JVal* a = c.get("act_pool"))
                 for (int k = 0; k < a->count(); k++) if (a->at(k).t == JVal::STR) ap.push_back(a->at(k).s);
@@ -89,11 +91,14 @@ int catalog_load(const char* path) {
             CatalogItem c{};
             copy_str(c.id, sizeof(c.id), id);
             copy_str(c.zh, sizeof(c.zh), it.str("zh", id.c_str()));
+            copy_str(c.en, sizeof(c.en), it.str("en", id.c_str()));
             copy_str(c.kind, sizeof(c.kind), it.str("kind", ""));
             copy_str(c.cls, sizeof(c.cls), it.str("cls", ""));
             copy_str(c.part, sizeof(c.part), it.str("part", ""));
             copy_str(c.desc, sizeof(c.desc), it.str("desc", ""));
             copy_str(c.desc2, sizeof(c.desc2), it.str("desc2", ""));
+            copy_str(c.en_desc, sizeof(c.en_desc), it.str("en_desc", ""));
+            copy_str(c.en_desc2, sizeof(c.en_desc2), it.str("en_desc2", ""));
             c.num = (int)it.num("num", 0);
             c.defect = (int)it.num("defect", 0);
             index[id] = (int)items.size();
@@ -108,6 +113,7 @@ int catalog_load(const char* path) {
     g_mutIndex.swap(mutIndex);
     g_classIds.swap(classIds);
     g_classZh.swap(classZh);
+    g_classEn.swap(classEn);
     g_classAct.swap(classAct);
     g_classPas.swap(classPas);
     g_stamp = stamp;
@@ -156,6 +162,11 @@ const char* catalog_class_id(int i) {
 const char* catalog_class_zh(int i) {
     if (i < 0 || i >= (int)g_classZh.size()) return "";
     return g_classZh[(size_t)i].c_str();
+}
+
+const char* catalog_class_en(int i) {
+    if (i < 0 || i >= (int)g_classEn.size()) return "";
+    return g_classEn[(size_t)i].c_str();
 }
 
 const std::vector<std::string>* catalog_class_pool(int i, bool actives) {

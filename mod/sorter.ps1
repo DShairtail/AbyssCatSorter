@@ -1,0 +1,238 @@
+# sorter.ps1 — Abyss Cat Sorter launcher: launch / inject / check / reinject / uninstall.
+# Usage (usually called by launch.bat or launch_EN.bat):
+#   powershell -ExecutionPolicy Bypass -File tools\sorter.ps1 -Action start -Lang zh
+#   -Action: start | inject | check | reinject | uninstall | menu (default)
+#   -Lang:   zh (default) | en
+
+param([string]$Action = "menu", [string]$Lang = "zh")
+
+$ErrorActionPreference = "Stop"
+$Tools = $PSScriptRoot
+$Root  = Split-Path -Parent $Tools
+if ($Lang -ne "en") { $Lang = "zh" }
+
+function T([string]$zh, [string]$en) { if ($Lang -eq "en") { $en } else { $zh } }
+
+function Get-GameDir {
+    # 覆盖尽可能多的安装情况：注册表 → 全盘常见路径 → libraryfolders.vdf（Steam 库可在任意盘）。
+    $cands = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @('HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam')) {
+        try {
+            $sp = (Get-ItemProperty -Path $root -ErrorAction Stop).SteamPath
+            if ($sp) { $cands.Add((Join-Path $sp 'steamapps\common\Mewgenics')) }
+        } catch { }
+    }
+    foreach ($d in 'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') {
+        foreach ($rel in @('Steam\steamapps', 'SteamLibrary\steamapps', 'Program Files (x86)\Steam\steamapps', 'Program Files\Steam\steamapps')) {
+            $cands.Add($d + ':\' + $rel)
+        }
+    }
+    foreach ($sa in @($cands | Where-Object { $_ -like '*steamapps' })) {
+        $vdf = $sa + '\libraryfolders.vdf'
+        if (-not (Test-Path $vdf)) { continue }
+        try {
+            foreach ($line in Get-Content $vdf -ErrorAction Stop) {
+                if ($line -notmatch '"path"') { continue }
+                foreach ($m in [regex]::Matches($line, '"([A-Za-z]:[^"]*)"')) {
+                    $lib = $m.Groups[1].Value -replace '\\\\', '\'
+                    if ($lib) { $cands.Add($lib + '\steamapps\common\Mewgenics') }
+                }
+            }
+        } catch { }
+    }
+    foreach ($c in ($cands | Select-Object -Unique)) {
+        if (Test-Path $c) { return (Resolve-Path $c).Path }
+    }
+    return $null
+}
+
+function Get-Game {
+    return Get-Process Mewgenics -ErrorAction SilentlyContinue | Where-Object {
+        -not $_.HasExited -and $_.Threads.Count -gt 0 -and $_.MainWindowTitle -ne ''
+    } | Select-Object -First 1
+}
+
+function Test-Injected($proc) {
+    if (-not $proc) { return $false }
+    try {
+        return [bool]($proc.Modules | Where-Object { $_.ModuleName -like "AbyssCatSorter*" })
+    } catch { return $false }
+}
+
+function Test-GameBuild {
+    # Version gate: reads the Steam appmanifest buildid; only 1.2 (build 27136843) is allowed.
+    $game = Get-GameDir
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录" "Mewgenics game folder not found") }
+    $acf = Join-Path (Split-Path (Split-Path $game -Parent) -Parent) "appmanifest_686060.acf"
+    if (-not (Test-Path $acf)) {
+        Write-Host (T "版本检查：没有找到 Steam manifest（可能是非 Steam 安装），按 1.2 继续。" "Version check: no Steam manifest found (maybe a non-Steam install); continuing with 1.2.")
+        return $true
+    }
+    $build = $null
+    try {
+        $m = Select-String -Path $acf -Pattern '"buildid"\s+"(\d+)"' | Select-Object -First 1
+        if ($m) { $build = $m.Matches[0].Groups[1].Value }
+    } catch { }
+    if (-not $build) {
+        Write-Host (T "版本检查：读取 buildid 失败，按 1.2 继续。" "Version check: could not read buildid; continuing with 1.2.")
+        return $true
+    }
+    if ($build -ne "27136843") {
+        Write-Host ""
+        Write-Host (T "版本不对：当前游戏 buildid=$build，本 mod 只支持 Mewgenics 1.2（build 27136843）。" "Wrong version: game buildid=$build; this mod only supports Mewgenics 1.2 (build 27136843).")
+        Write-Host (T "注入已取消，游戏没有被动过。请等本 mod 更新，或在 Steam 里回退到 1.2 再试。" "Injection cancelled; the game was not touched. Wait for a mod update, or roll back to 1.2 on Steam.")
+        return $false
+    }
+    return $true
+}
+
+function Show-Check {
+    Write-Host (T "== 自检 ==" "== Self-check ==")
+    $game = Get-GameDir
+    if ($game) { Write-Host (T "游戏目录   : $game" "Game folder : $game") }
+    else { Write-Host (T "游戏目录   : 未找到（请确认 Steam 安装位置）" "Game folder : not found (check your Steam install)") }
+
+    $proc = Get-Game
+    if ($proc) { Write-Host (T "游戏进程   : 运行中 (pid=$($proc.Id))" "Game process: running (pid=$($proc.Id))") }
+    else { Write-Host (T "游戏进程   : 未运行" "Game process: not running") }
+
+    if ($proc) {
+        if (Test-Injected $proc) { Write-Host (T "面板注入   : 已注入 ✓" "Injection   : injected ✓") }
+        else { Write-Host (T "面板注入   : 未注入" "Injection   : not injected") }
+    } else {
+        Write-Host (T "面板注入   : （游戏未运行，无法判断）" "Injection   : (game not running; unknown)")
+    }
+
+    if ($game) {
+        $dll = Join-Path $game "mewobs_mod\AbyssCatSorter-0.1\AbyssCatSorter.dll"
+        if (Test-Path $dll) {
+            $len = (Get-Item $dll).Length
+            Write-Host (T "dll 文件    : ✓ ($([math]::Round($len/1KB,1)) KB)" "dll file    : ✓ ($([math]::Round($len/1KB,1)) KB)")
+        } else {
+            Write-Host (T "dll 文件    : ✗ 缺失（运行安装程序）" "dll file    : ✗ missing (run the installer)")
+        }
+        $run = Join-Path $game "mewobs_mod\AbyssCatSorter-0.1\run"
+        foreach ($f in @("abilities_catalog.json", "mutation_stats.json", "live_tables.json", "house_abilities.json")) {
+            if (Test-Path (Join-Path $run $f)) { Write-Host (T "数据 $f : ✓" "data $f : ✓") }
+            else { Write-Host (T "数据 $f : ✗ 缺失" "data $f : ✗ missing") }
+        }
+    }
+}
+
+function Invoke-Inject {
+    if (-not (Test-GameBuild)) { return }
+    $game = Get-GameDir
+    $dll = if ($game) { Join-Path $game "mewobs_mod\AbyssCatSorter-0.1\AbyssCatSorter.dll" } else { "" }
+    $out = & (Join-Path $Tools "inject.ps1") -Dll $dll 2>&1 | Out-String
+    $out = $out.Trim()
+    if ($out) { Write-Host $out }
+    if ($out -notmatch "injected:") {
+        throw (T "注入没有成功（游戏可能还没进主菜单）。稍等几秒再试，或选 3 自检看状态。" "Injection failed (the game may not be at the main menu yet). Wait a few seconds and retry, or choose 3 to check.")
+    }
+    Write-Host (T "注入成功。进家园后按 F8 打开面板。" "Injection succeeded. Press F8 in your home screen to open the panel.")
+}
+
+function Invoke-Uninstall {
+    $game = Get-GameDir
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录（手动装过的话，请手动删除游戏目录下的 mewobs_mod\AbyssCatSorter-0.1 文件夹）" "Mewgenics game folder not found (if you installed manually, delete mewobs_mod\AbyssCatSorter-0.1 by hand)") }
+    $dir = Join-Path $game "mewobs_mod\AbyssCatSorter-0.1"
+    if (-not (Test-Path $dir)) { Write-Host (T "没有找到 $dir —— 可能已经卸载过了。" "$dir not found - maybe already uninstalled."); return }
+    $proc = Get-Game
+    if ($proc) { Write-Host (T "游戏正在运行（pid=$($proc.Id)）。请先关闭游戏再卸载，否则 dll 被占用删不掉。" "Game is running (pid=$($proc.Id)). Close it before uninstalling, or the dll stays locked."); return }
+    Write-Host (T "将删除: $dir" "Removing: $dir")
+    try {
+        Remove-Item $dir -Recurse -Force -ErrorAction Stop
+        Write-Host (T "已卸载：$dir 已删除。" "Uninstalled: $dir deleted.")
+    } catch {
+        Write-Host (T "删除失败: $($_.Exception.Message)" "Delete failed: $($_.Exception.Message)")
+        Write-Host (T "可能被游戏/杀毒占用：关闭游戏和杀毒后重试；仍不行就手动删掉这个文件夹。" "Maybe locked by the game or antivirus; close them and retry, or delete the folder by hand.")
+    }
+}
+
+function Invoke-Install {
+    $game = Get-GameDir
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录" "Mewgenics game folder not found") }
+    $dst = Join-Path $game "mewobs_mod\AbyssCatSorter-0.1"
+    Write-Host (T "安装到: $dst" "Installing to: $dst")
+    New-Item -ItemType Directory -Force $dst | Out-Null
+    Copy-Item (Join-Path $Root "*") $dst -Recurse -Force
+    Ensure-Abilities
+    Write-Host (T "安装完成。以后双击 launch.bat 启动（每次启动会自动刷新猫数据）。" "Installed. Double-click launch.bat to start (cat data refreshes on every launch).")
+}
+
+function Ensure-Abilities {
+    # 每次启动前用内置 python 从最新存档重新生成 house_abilities（新猫/新存档自动跟上）
+    $game = Get-GameDir
+    if (-not $game) { return }
+    $dst = Join-Path $game "mewobs_mod\AbyssCatSorter-0.1"
+    $py = Join-Path $dst "tools\python\python.exe"
+    $gen = Join-Path $dst "tools\house_abilities.py"
+    $out = Join-Path $dst "run\house_abilities.json"
+    if ((Test-Path $py) -and (Test-Path $gen)) {
+        try {
+            & $py $gen --out $out 2>&1 | Out-Null
+            Write-Host (T "猫数据已刷新。" "Cat data refreshed.")
+        } catch {
+            Write-Host (T "猫数据刷新失败（继续启动）: $_" "Cat data refresh failed (continuing): $_")
+        }
+    }
+}
+
+function Start-GameAndInject {
+    if (-not (Test-GameBuild)) { return }
+    Ensure-Abilities
+    $game = Get-GameDir
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录（需要先运行安装程序）" "Mewgenics game folder not found (run the installer first)") }
+    $proc = Get-Game
+    if (-not $proc) {
+        Write-Host (T "游戏未运行，通过 Steam 启动..." "Game not running; launching through Steam...")
+        Start-Process "steam://rungameid/686060"
+    } else {
+        Write-Host (T "游戏已在运行 (pid=$($proc.Id))" "Game already running (pid=$($proc.Id))")
+    }
+    Invoke-Inject
+}
+
+function Show-Menu {
+    while ($true) {
+        Write-Host ""
+        Write-Host "==== Abyss Cat Sorter ===="
+        Write-Host (T "  1. 启动游戏并注入（一键）" "  1. Launch game and inject (one-click)")
+        Write-Host (T "  2. 仅注入（游戏已开）" "  2. Inject only (game already running)")
+        Write-Host (T "  3. 自检" "  3. Self-check")
+        Write-Host (T "  4. 重新注入（已注入会提示）" "  4. Re-inject (tells you if already injected)")
+        Write-Host (T "  5. 卸载（删除 mewobs_mod\AbyssCatSorter-0.1）" "  5. Uninstall (delete mewobs_mod\AbyssCatSorter-0.1)")
+        Write-Host (T "  0. 退出" "  0. Exit")
+        $c = Read-Host (T "选择" "Select")
+        switch ($c) {
+            "1" { try { Start-GameAndInject } catch { Write-Host (T "失败: $_" "Failed: $_") } ; break }
+            "2" { try { Invoke-Inject } catch { Write-Host (T "失败: $_" "Failed: $_") } ; break }
+            "3" { Show-Check ; break }
+            "4" {
+                $p = Get-Game
+                if (-not $p) { Write-Host (T "游戏未运行，先启动游戏。" "Game not running; start it first.") }
+                elseif (Test-Injected $p) { Write-Host (T "面板已经注入过了。要重新加载请重启游戏再注入。" "Already injected. Restart the game before injecting again.") }
+                else { try { Invoke-Inject } catch { Write-Host (T "失败: $_" "Failed: $_") } }
+                break
+            }
+            "5" { try { Invoke-Uninstall } catch { Write-Host (T "失败: $_" "Failed: $_") }; break }
+            "0" { return }
+            default { Write-Host (T "无效选择" "Invalid choice") }
+        }
+    }
+}
+
+switch ($Action) {
+    "start"    { Start-GameAndInject }
+    "inject"   { Invoke-Inject }
+    "check"    { Show-Check }
+    "reinject" {
+        $p = Get-Game
+        if (-not $p) { throw (T "游戏未运行" "Game is not running") }
+        if (Test-Injected $p) { Write-Host (T "已注入，无需重新注入（重载需重启游戏）。" "Already injected; no need to re-inject (a reload needs a game restart).") }
+        else { Invoke-Inject }
+    }
+    "uninstall" { Invoke-Uninstall }
+    "install"  { try { Invoke-Install } catch { Write-Host (T "失败: $_" "Failed: $_") } }
+    default    { Show-Menu }
+}

@@ -1,0 +1,22 @@
+Abyss Cat Sorter — Quick Start
+
+1. 双击 AbyssCatSorter-0.1\AbyssCatSorter\install.bat，等它显示「安装完成」。
+   安装器会把 mod 内容复制到「游戏目录\mewobs_mod\AbyssCatSorter-0.1\」
+   （游戏目录：Steam → 库 → Mewgenics → 右键「管理」→「浏览本地文件」）。
+2. 双击 游戏目录\mewobs_mod\AbyssCatSorter-0.1\launch.bat（中文界面）或 launch_EN.bat（英文界面），按 1。
+3. 进游戏家园，按 F8 打开面板。
+
+卸载：双击 游戏目录\mewobs_mod\AbyssCatSorter-0.1\uninstall.bat（或包内 AbyssCatSorter\uninstall.bat），
+只删除 mewobs_mod\AbyssCatSorter-0.1，不动 mewobs_mod 下别的 mod。
+
+如果安装器跑不起来（被杀毒拦/双击无反应）：
+   手动把 AbyssCatSorter 文件夹里的「所有内容」复制到 游戏目录\mewobs_mod\AbyssCatSorter-0.1\（没有就新建），
+   然后双击 游戏目录\mewobs_mod\AbyssCatSorter-0.1\launch.bat，按 1。
+
+提示「游戏正在运行」→ 先关掉游戏，再双击一次安装。
+
+如果 Windows 提示「已保护你的电脑」或「Internet 安全设置阻止打开」：
+这是下载标记（不是病毒检测）——点「仍要打开」；或者先右键 zip → 属性 →
+勾选「解除锁定」 → 确定，再解压。
+
+详细说明：AbyssCatSorter\README.md（中文）/ README_EN.md（English）

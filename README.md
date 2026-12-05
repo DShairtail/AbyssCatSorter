@@ -22,14 +22,20 @@ Mewgenics. Single-player tool, runs locally, no network access, no telemetry.
 
 ## Build
 
+1. Install **Visual Studio 2022** with the "Desktop development with C++" workload.
+2. Open the **x64 Native Tools Command Prompt for VS 2022** (or call `vcvars64.bat`).
+3. From the repository root, run:
+
 ```bat
-:: In a VS2022 x64 developer prompt:
-cd src
 build.cmd
 ```
 
-`build.cmd` compiles the DLL (output `mewobs.dll`). Adjust paths in `build.cmd` if your
-checkout layout differs.
+It compiles `src/*.cpp` + `third_party/imgui` and writes `build\mewobs.dll`.
+
+Release packaging (optional): rename the built DLL to `AbyssCatSorter.dll`, put it in a
+mod folder together with the scripts from `mod\` and a portable Python runtime, and ship
+that folder as a ZIP. The released archive is exactly this: the DLL built from the sources
+above + the launcher scripts + a portable Python runtime (used only to read the local save).
 
 ## Layout
 

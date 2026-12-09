@@ -142,6 +142,22 @@ function Show-Check {
             if (Test-Path (Join-Path $run $f)) { Write-Host (T "数据 $f : ✓" "data $f : ✓") }
             else { Write-Host (T "数据 $f : ✗ 缺失" "data $f : ✗ missing") }
         }
+        # 2026-12-09：读 mewobs.log 最后几行，告诉玩家 overlay 是否真的挂上（F8 没反应的第一线索）
+        $log = Join-Path $run "mewobs.log"
+        if (Test-Path $log) {
+            $tail = @(Get-Content $log -Tail 40 -ErrorAction SilentlyContinue)
+            $errHit = $tail | Select-String 'exception|disabled for session' | Select-Object -First 1
+            $initHit = $tail | Select-String 'init failed 3x' | Select-Object -First 1
+            $hookHit = $tail | Select-String 'IAT hooked' | Select-Object -First 1
+            $f8Hit = $tail | Select-String 'F8' | Select-Object -First 1
+            if ($errHit) { Write-Host (T "overlay 日志 : ✗ 有异常/已禁用（看 run\mewobs.log）" "overlay log : ✗ exception/disabled (see run\mewobs.log)") -ForegroundColor Yellow }
+            elseif ($initHit) { Write-Host (T "overlay 日志 : ✗ ImGui 初始化失败" "overlay log : ✗ ImGui init failed") -ForegroundColor Yellow }
+            elseif (-not $hookHit) { Write-Host (T "overlay 日志 : ✗ 没看到 SwapBuffers hook 成功（游戏版本/加载方式）" "overlay log : ✗ no SwapBuffers hook success line") -ForegroundColor Yellow }
+            elseif (-not $f8Hit) { Write-Host (T "overlay 日志 : hook 成功，但还没看到 F8 事件" "overlay log : hook ok, no F8 event yet") -ForegroundColor Yellow }
+            else { Write-Host (T "overlay 日志 : ✓ 已 hook 且 F8 有响应" "overlay log : ✓ hooked and F8 handled") -ForegroundColor Green }
+        } else {
+            Write-Host (T "overlay 日志 : 未找到 run\mewobs.log" "overlay log : run\mewobs.log not found") -ForegroundColor Yellow
+        }
     }
 }
 

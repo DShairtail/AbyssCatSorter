@@ -5093,6 +5093,40 @@ static void event_dump_ev() {
     }
 }
 
+// 2026-12-09 22:0x：事件猫/肉鸽队伍定位——在 Entity（ev+0x18 / adv+0x18）里找 CatData 指针。
+// 只做「直接指针 + is_catdata」浅层扫描（cat_of 的 discover 在游戏线程太慢，需要再开）。
+static void scan_entity_cats(void* ent, const char* tag) {
+    if (!ent) { logf("%s: no entity", tag); return; }
+    for (int off = 0; off < 0x800; off += 8) {
+        void* p = nullptr;
+        if (!mc::read_bytes((char*)ent + off, &p, 8) || !p) continue;
+        if ((uintptr_t)p < 0x10000) continue;
+        if (!mc::is_catdata(p)) continue;
+        mc::CatInfo ci;
+        mc::read_cat(p, ci);
+        logf("%s: +0x%03X -> %p name=%s lv=%d stats=[%d,%d,%d,%d,%d,%d,%d]",
+             tag, off, p, ci.name, ci.level,
+             ci.stats[0], ci.stats[1], ci.stats[2], ci.stats[3], ci.stats[4], ci.stats[5], ci.stats[6]);
+    }
+}
+static void event_cat_scan() {
+    void* ev = get_world_event(-1);
+    if (ev) {
+        void* ent = nullptr;
+        mc::read_bytes((char*)ev + 0x18, &ent, 8);
+        logf("evcat: ev=%p entity=%p", ev, ent);
+        scan_entity_cats(ent, "evcat");
+    }
+    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    void* adv = nullptr;
+    if (base && mc::read_bytes((void*)(base + 0x14046C0), &adv, 8) && adv) {
+        void* ent = nullptr;
+        mc::read_bytes((char*)adv + 0x18, &ent, 8);
+        logf("advcat: adv=%p entity=%p", adv, ent);
+        scan_entity_cats(ent, "advcat");
+    }
+}
+
 // 2026-12-08 20:1x：实验——只写选中选项（ev+0x100），不调 roll，看 SWF 状态机是否自己推进
 // （目标是消掉「我们调 roll + SWF 又调一次 roll」的重复动作）。
 static void event_pick3(int k) {
@@ -6809,6 +6843,10 @@ static void poll_console_cmd() {
     }
     if (!strcmp(lines[0], "__event_ev__")) {   // 2026-12-09 00:3x：dump ev 里的指针（找事件猫）
         event_dump_ev();
+        return;
+    }
+    if (!strcmp(lines[0], "__event_cat__")) {   // 2026-12-09 22:0x：在 ev/adv 的 Entity 里找 CatData（事件猫/队伍）
+        event_cat_scan();
         return;
     }
     if (!strcmp(lines[0], "__adv_dump__")) {   // 2026-12-09 00:3x：dump 冒险管理器里的对象（找小队/猫）

@@ -2078,9 +2078,16 @@ static void render_frame() {
              dio.MousePos.x, dio.MousePos.y, (long)cp.x, (long)cp.y);
     }
     ImGui::NewFrame();
-    if (ImGui::IsKeyPressed(ImGuiKey_F8, false)) {
-        g_visible = !g_visible;
-        logf("overlay: F8 toggled visible=%d", (int)g_visible);
+    // 2026-12-09：F8 改用 GetAsyncKeyState 边沿检测，不再依赖 ImGui 消息路径
+    //（社区反馈：注入成功但 F8 没反应——按键可能没进 ImGui 的输入链）。
+    {
+        static bool f8_prev = false;
+        bool f8_now = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8_now && !f8_prev) {
+            g_visible = !g_visible;
+            logf("overlay: F8 (async) toggled visible=%d", (int)g_visible);
+        }
+        f8_prev = f8_now;
     }
     if ((g_frames % 120) == 1) house_view_refresh();   // 每 2 秒请求一次数据刷新（游戏线程重建）
     if (g_visible) { draw_test_panel(); draw_settings_window(); } else g_panelShown = false;

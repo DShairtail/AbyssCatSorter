@@ -36,7 +36,15 @@ function Get-GameDir {
             if ($sp) { $cands.Add((Join-Path $sp 'steamapps\common\Mewgenics')) }
         } catch { }
     }
-    foreach ($d in 'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') {
+    # 2026-12-09 修复 0.3.1 回归：只遍历「存在且就绪」的盘符。
+    # 对不存在的 A: 调 Test-Path/Resolve-Path 会在部分机器上抛
+    # 「Cannot find drive. A drive with the name 'A' does not exist.」（社区反馈 install.bat 直接崩）。
+    $drives = @()
+    try {
+        $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object { $_.Name.Substring(0, 1) })
+    } catch { }
+    if (-not $drives) { $drives = @('C', 'D', 'E') }
+    foreach ($d in $drives) {
         foreach ($rel in @('Steam\steamapps', 'SteamLibrary\steamapps', 'Program Files (x86)\Steam\steamapps', 'Program Files\Steam\steamapps')) {
             $cands.Add($d + ':\' + $rel)
         }

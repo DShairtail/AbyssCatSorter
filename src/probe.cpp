@@ -546,6 +546,7 @@ static void snapshot() {
 
 // --- hooks ---------------------------------------------------------------------
 static void poll_console_cmd();
+static void poll_lvlup_wait();      // 2026-12-09：升级替换面板帧回调等待（不阻塞主线程）
 static void poll_pending_event();   // 分帧 apply（事件 pick）
 static void watch_state();
 static void inject_step();
@@ -734,6 +735,7 @@ static void __fastcall hook_frame(void* self) {
     if (f % 15 == 0) {
         __try { poll_rogue_state(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         __try { scene_watch(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { poll_lvlup_wait(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
 
@@ -1471,6 +1473,7 @@ static void scan_cats() {
 // 扫描放到工作线程：全内存扫要 1-2 秒，跑在狗帧回调里会冻住游戏。
 // 注意 dump_json 仍由这个线程写文件——并发写概率很低，先接受（后续改成回传缓冲区）。
 static volatile LONG g_catBusy = 0;
+static bool scan_cats_ecs();   // 2026-12-09：ECS 表直读版（定义在 build_housecat_map_ecs 之后）
 static DWORD WINAPI cat_thread(LPVOID) {
     ULONGLONG t0 = GetTickCount64();
     __try { scan_cats(); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("cat thread fault"); }
@@ -1484,7 +1487,7 @@ static DWORD WINAPI snap_thread(LPVOID) {
     ULONGLONG t0 = GetTickCount64();
     __try {
         scan_inv_blob();
-        scan_cats();
+        if (!scan_cats_ecs()) scan_cats();   // 2026-12-09：先试 ECS 表直读（毫秒），失败回退全扫
         read_collar_offer();   // 读 RogueMode 的 collar offer（不 hook，读全局；非 Rogue 时自动跳过）
         read_rogue_state();    // 读 RogueMode 全局状态（为 V1 边界事件铺路）
         static char st[CATS_JSON_CAP + 65536];
@@ -3042,9 +3045,11 @@ static void* g_lastHouse = nullptr;
 static const char* scene_now() {
     DWORD now = GetTickCount();
     if (g_battleActive) return "BATTLE";
+    // 2026-12-09 21:2x：LEVELUP 判据提到 EVENT 之前——事件结算后 tick 窗口内弹升级界面时，
+    // 原来 EVENT 压过 LEVELUP，event_auto 在事件态发 skip/next（21:21 崩溃的直接背景）。
+    if (g_tickLevel && now - g_tickLevel <= 2000) return "LEVELUP";
     if (g_tickEvent && now - g_tickEvent <= 10000) return "EVENT";
     if (ev_alive()) return "EVENT";
-    if (g_tickLevel && now - g_tickLevel <= 2000) return "LEVELUP";
     if (g_tickClass && now - g_tickClass <= 2000) return "CLASS_CHOOSER";
     if (g_tickShop && now - g_tickShop <= 10000) return "SHOP";
     if (g_tickMap && now - g_tickMap <= 2000) return "MAP";
@@ -3266,6 +3271,34 @@ static bool build_housecat_map_ecs() {
         return n > 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) { logf("select: ecs enum fault"); }
     return false;
+}
+
+// 2026-12-09：ECS 表直读版猫快照（毫秒级）——替代 scan_cats 的全内存扫（3s）。
+// 复用 build_housecat_map_ecs 的 0x44A HouseCat 表；失败/0 只返回 false，由调用方回退全扫。
+static bool scan_cats_ecs() {
+    static char out[CATS_JSON_CAP];
+    static char extra[700];
+    ULONGLONG t0 = GetTickCount64();
+    if (!build_housecat_map_ecs()) return false;
+    int olen = _snprintf_s(out, sizeof(out), _TRUNCATE, "{\"cats\":[");
+    if (olen < 0) return false;
+    int n = 0;
+    for (int i = 0; i < g_hcCount && n < MAX_CATS; ++i) {
+        if (!cat_check((uint64_t)g_hcAddrs[i], extra, sizeof(extra))) continue;
+        emit_cat((uint64_t)g_hcAddrs[i], extra, out, sizeof(out), olen, n);
+        g_catCache[n] = (uint64_t)g_hcAddrs[i];
+        ++n;
+    }
+    if (n <= 0) { logf("cat scan ecs: 0 cats, fallback"); return false; }
+    g_catCacheN = n;
+    if (olen >= 0 && olen < (int)sizeof(out) - 200) {
+        int m = _snprintf_s(out + olen, sizeof(out) - olen, _TRUNCATE,
+                            "],\"elapsed_ms\":%llu,\"cache\":false,\"ecs\":true}\n",
+                            (unsigned long long)(GetTickCount64() - t0));
+        if (m > 0) { olen += m; write_text_file(CATS_JSON, out); strncpy_s(g_catsJson, out, _TRUNCATE); }
+    }
+    logf("cat scan via ecs, cats=%d, elapsed=%llums", n, (unsigned long long)(GetTickCount64() - t0));
+    return true;
 }
 
 // ECS 枚举房间：type 0x1D2 = CatPlacementArea（含空房间）；+0x61 != 0 才是真房间。
@@ -4103,6 +4136,11 @@ static void dump_lvlup(void* self) {
 // 2026-12-07：升级界面「选择」入口（子智能体逆向：0x396630 等价于点击第 N 张卡）
 // screen+0x360 = 选项 vector（元素 0xF0，+0xC8 = 技能名 std::string）。
 static void* g_lvlupSelf = nullptr;
+// 2026-12-09 21:0x：lvlup_finish 异步化——pick 后不在游戏主线程 Sleep 等替换面板（重发时累计卡 18s），
+// 改成置等待标志、由 hook_frame 每 15 帧扫 poll_lvlup_wait() 处理。
+static volatile LONG g_lvlupWait = 0;   // 1 = 正在等替换面板
+static DWORD g_lvlupWaitStart = 0;
+static int g_lvlupWaitSlot = 0;
 
 static void read_game_stdstring(unsigned char* base, int off, char* out, int cap) {
     out[0] = 0;
@@ -4153,33 +4191,65 @@ static void pick_lvlup(int index) {
 
 // 2026-12-08 21:2x：能力替换两步封装——pick 候选（type=4 会进「选替换槽」界面）→ 等 → 点 spellN。
 // 21:26 实测：pick 0 → spell0 → sceneChange MAP。
+// 2026-12-09 21:0x（卡顿修复）：原来在游戏主线程 Sleep(200)×15 等面板——重发时累计阻塞 18s。
+// 现在 pick 后立即返回，置 g_lvlupWait，由 poll_lvlup_wait()（hook_frame 每 15 帧）逐帧扫；
+// 入口读 0x318==1 直接返回（重发/关闭动画窗口不再 pick，也不傻等）。
 static void call_button(void* btn, const char* label, unsigned long long base);   // 前向（定义在后面）
 static void lvlup_finish(int index, int slot) {
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
     if (!base) { logf("lvlup_finish: no base"); return; }
     if (!g_lvlupSelf) { logf("lvlup_finish: no screen"); return; }
+    // 2026-12-09 21:2x：场景过渡中不 pick——DoTransition 后立刻 pick 会碰到正在换/销毁的屏，
+    // SWF 回调访问残留 WorldEvent 读 [ev-8] 崩溃（21:21 实测）。上层 4s 冷却后会重试。
+    if (g_tickSceneChange && GetTickCount() - g_tickSceneChange <= 500) {
+        logf("lvlup_finish: 场景过渡中，跳过本次（防 pick 到换屏中的对象）");
+        return;
+    }
+    unsigned char applied = 0;
+    if (!mc::read_bytes((char*)g_lvlupSelf + 0x318, &applied, 1)) {
+        logf("lvlup_finish: screen 已失效，跳过（重发/旧指针）");
+        return;
+    }
+    if (applied == 1) {
+        logf("lvlup_finish: 已应用过(0x318=1)，跳过（重发/关闭动画窗口）");
+        return;
+    }
     pick_lvlup(index);
-    // 2026-12-08 21:2x（带鱼）：关键在「检测替换面板是否弹出」——`newthing`（新技能名）只在替换面板出现，
-    // 等它的 impl(+0xF0) 非空就是面板已建好。属性候选不会弹面板，等 3 秒后直接当「已关闭」。
+    g_lvlupWaitSlot = slot;
+    g_lvlupWaitStart = GetTickCount();
+    InterlockedExchange(&g_lvlupWait, 1);
+    logf("lvlup_finish: pick %d 已发，等替换面板（帧回调 3s 超时，不阻塞）", index);
+}
+
+// 2026-12-09 21:0x：替换面板帧回调——newthing impl 非空 = 面板已建好 → 点 spellN；
+// 3s 没出现就清等待（属性候选/界面已关）。在主线程（hook_frame）执行，call_button 安全。
+static void poll_lvlup_wait() {
+    if (InterlockedCompareExchange(&g_lvlupWait, 1, 1) != 1) return;
+    if (!g_lvlupSelf) { InterlockedExchange(&g_lvlupWait, 0); return; }
+    if (GetTickCount() - g_lvlupWaitStart > 3000) {
+        InterlockedExchange(&g_lvlupWait, 0);
+        logf("lvlup_finish: 3s 无替换面板（属性候选/界面已关），结束等待");
+        return;
+    }
     void* nb = nullptr;
-    for (int t = 0; t < 15 && !nb; ++t) {
-        Sleep(200);
-        for (int i = 0; i < g_btnN; i++) {
-            if (!strcmp(g_btnCache[i].name, "newthing") && g_btnCache[i].ptr) {
-                void* impl = nullptr;
-                mc::read_bytes((char*)g_btnCache[i].ptr + 0xF0, &impl, 8);
-                if (impl) { nb = g_btnCache[i].ptr; break; }
-            }
+    for (int i = 0; i < g_btnN && i < 48; i++) {
+        if (!strcmp(g_btnCache[i].name, "newthing") && g_btnCache[i].ptr) {
+            void* impl = nullptr;
+            mc::read_bytes((char*)g_btnCache[i].ptr + 0xF0, &impl, 8);
+            if (impl) { nb = g_btnCache[i].ptr; break; }
         }
     }
-    if (!nb) { logf("lvlup_finish: pick %d done, 无替换面板（属性候选/界面已关）", index); return; }
+    if (!nb) return;
     char want[16];
-    _snprintf_s(want, sizeof(want), _TRUNCATE, "spell%d", slot);
+    _snprintf_s(want, sizeof(want), _TRUNCATE, "spell%d", g_lvlupWaitSlot);
     void* b = nullptr;
-    for (int i = 0; i < g_btnN; i++)
+    for (int i = 0; i < g_btnN && i < 48; i++)
         if (!strcmp(g_btnCache[i].name, want)) { b = g_btnCache[i].ptr; break; }
+    InterlockedExchange(&g_lvlupWait, 0);
     if (!b) { logf("lvlup_finish: 替换面板出现但无 %s", want); return; }
-    logf("lvlup_finish: 替换面板 newthing=%p → 点 %s=%p", nb, want, b);
+    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    if (!base) return;
+    logf("lvlup_finish: 替换面板 newthing=%p → 点 %s=%p（帧回调）", nb, want, b);
     call_button(b, want, base);
 }
 static void* g_lvlApplyOrig = nullptr;   // 2026-12-08 21:2x：apply 0x398130 观测
@@ -4554,6 +4624,200 @@ static void* scan_world_event(int wantStage) {
     return best;
 }
 
+// 2026-12-09：判活扫描（dll 版，替代 python 全内存扫）——找「8 字节指针 = 候选地址 且 前 8 字节 == 1」
+// 的持有对象（字符串对象 {refcount,ptr,0,size,cap}）。输入第二行 = 逗号分隔候选地址（hex）。
+static void scan_ptr_holders(const char* list) {
+    unsigned long long addrs[32] = {0};
+    int n = 0;
+    const char* p = list;
+    while (*p && n < 32) {
+        char* end = nullptr;
+        unsigned long long v = _strtoui64(p, &end, 16);
+        if (end == p) break;
+        if (v) addrs[n++] = v;
+        p = end;
+        while (*p == ',' || *p == ' ') ++p;
+    }
+    if (!n) { logf("scanptr: no addrs"); return; }
+    bool alive[32] = {false};
+    HANDLE h = GetCurrentProcess();
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    unsigned char* p2 = (unsigned char*)si.lpMinimumApplicationAddress;
+    unsigned char* endp = (unsigned char*)si.lpMaximumApplicationAddress;
+    MEMORY_BASIC_INFORMATION mbi;
+    const size_t CHUNK = 4u << 20;
+    const SIZE_T SMALL = 0x100000;
+    unsigned char* buf = (unsigned char*)malloc(CHUNK);
+    if (!buf) { logf("scanptr: no mem"); return; }
+    // 两阶段：先只扫 ≤1MB 的私有 RW 区（字符串对象/文本缓存在小块），未命中再扫大区（fallback）
+    for (int stage = 0; stage < 2; ++stage) {
+        bool all = true;
+        for (int i = 0; i < n; ++i) if (!alive[i]) { all = false; break; }
+        if (all) break;
+        p2 = (unsigned char*)si.lpMinimumApplicationAddress;
+        while (p2 < endp) {
+            if (!VirtualQueryEx(h, p2, &mbi, sizeof(mbi))) { p2 += 0x1000; continue; }
+            SIZE_T size = mbi.RegionSize;
+            if (!size) break;
+            DWORD prot = mbi.Protect & 0xFF;
+            bool isSmall = size <= SMALL;
+            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & PAGE_GUARD) &&
+                (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE) &&
+                ((stage == 0 && isSmall) || (stage == 1 && !isSmall))) {
+                for (SIZE_T off = 0; off < size; off += CHUNK) {
+                    size_t rd = (size - off) < CHUNK ? (size - off) : CHUNK;
+                    unsigned char* blk = p2 + off;
+                    if (!mc::read_bytes(blk, buf, rd)) continue;
+                    for (int i = 0; i < n; ++i) {
+                        if (alive[i]) continue;
+                        unsigned char pat[8]; memcpy(pat, &addrs[i], 8);
+                        size_t q = 0;
+                        while (q + 8 <= rd) {
+                            unsigned char* hit = (unsigned char*)memchr(buf + q, pat[0], rd - q);
+                            if (!hit) break;
+                            size_t pos = hit - buf;
+                            if (pos >= 8 && memcmp(hit, pat, 8) == 0) {
+                                unsigned long long r = 0; memcpy(&r, hit - 8, 8);
+                                if (r == 1) { alive[i] = true; break; }
+                            }
+                            q = pos + 1;
+                        }
+                    }
+                    bool all2 = true;
+                    for (int i = 0; i < n; ++i) if (!alive[i]) { all2 = false; break; }
+                    if (all2) break;
+                }
+            }
+            p2 += size;
+        }
+    }
+    free(buf);
+    char out[512] = {0};
+    int o = 0;
+    for (int i = 0; i < n; ++i) {
+        o += _snprintf_s(out + o, sizeof(out) - o, _TRUNCATE, "%s0x%llx:%d", i ? "," : "", addrs[i], alive[i] ? 1 : 0);
+    }
+    logf("scanptr: n=%d %s", n, out);
+}
+
+// 2026-12-09 21:4x：判活扫描挪 worker 线程——原来在游戏主线程全扫 2GB（两次 ~6s），带鱼 21:42 报卡住。
+static volatile LONG g_scanPtrBusy = 0;
+static char g_scanPtrList[2048] = {0};
+static DWORD WINAPI scan_ptr_thread(LPVOID) {
+    __try { scan_ptr_holders(g_scanPtrList); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("scanptr: thread fault"); }
+    InterlockedExchange(&g_scanPtrBusy, 0);
+    return 0;
+}
+
+// 2026-12-09 21:4x：eventdesc 提速——dll 侧扫「跳过 U+200B 的模板锚点」候选。
+// 输入：`__ev_find__` 第二行 = anchor 的 UTF-16LE hex（无 ZWSP，字符间 0x200B 由匹配时跳过）。
+// 输出：run/ev_cands.json {ts,n,ms,addrs}。worker 线程扫，不阻塞游戏帧。
+static volatile LONG g_evFindBusy = 0;
+static volatile LONG g_evFindFull = 0;   // 0 = 只扫 ≤1MB 小块（快）；1 = 全扫（判活全 0 时回退用）
+static char g_evFindHex[4096] = {0};
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// 从 buf 的 q（字节偏移）起按 2 字节字符比较 anch，跳过 0x200B；整段匹配返回 true。
+static bool ev_match_at(const unsigned char* buf, size_t rd, size_t q, const WCHAR* anch, int nch) {
+    size_t i = q;
+    int ai = 0;
+    while (ai < nch) {
+        if (i + 1 >= rd) return false;
+        WCHAR c = (WCHAR)(buf[i] | (buf[i + 1] << 8));
+        if (c == 0x200B) { i += 2; continue; }
+        if (c != anch[ai]) return false;
+        i += 2; ++ai;
+    }
+    return true;
+}
+
+static DWORD WINAPI ev_find_thread(LPVOID) {
+    DWORD t0 = GetTickCount();
+    __try {
+        int hl = (int)strlen(g_evFindHex);
+        if (hl < 4 || (hl & 3)) { logf("evfind: bad hex len %d", hl); }
+        else {
+            int nch = hl / 4;
+            if (nch > 900) nch = 900;
+            WCHAR* anch = (WCHAR*)malloc(sizeof(WCHAR) * (size_t)nch);
+            if (!anch) { logf("evfind: no mem"); }
+            else {
+                bool bad = false;
+                for (int i = 0; i < nch && !bad; ++i) {
+                    int h0 = hexval(g_evFindHex[i * 4]), h1 = hexval(g_evFindHex[i * 4 + 1]);
+                    int h2 = hexval(g_evFindHex[i * 4 + 2]), h3 = hexval(g_evFindHex[i * 4 + 3]);
+                    if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) { bad = true; break; }
+                    anch[i] = (WCHAR)((h0 * 16 + h1) | ((h2 * 16 + h3) << 8));
+                }
+                if (bad) { logf("evfind: bad hex chars"); }
+                else {
+                    unsigned char lo = (unsigned char)(anch[0] & 0xFF);
+                    unsigned char hi = (unsigned char)((anch[0] >> 8) & 0xFF);
+                    unsigned long long addrs[200];
+                    int n = 0;
+                    HANDLE h = GetCurrentProcess();
+                    SYSTEM_INFO si; GetSystemInfo(&si);
+                    unsigned char* p = (unsigned char*)si.lpMinimumApplicationAddress;
+                    unsigned char* endp = (unsigned char*)si.lpMaximumApplicationAddress;
+                    MEMORY_BASIC_INFORMATION mbi;
+                    const size_t CHUNK = 4u << 20;
+                    unsigned char* buf = (unsigned char*)malloc(CHUNK);
+                    if (buf) {
+                        while (p < endp && n < 200) {
+                            if (!VirtualQueryEx(h, p, &mbi, sizeof(mbi))) { p += 0x1000; continue; }
+                            SIZE_T size = mbi.RegionSize;
+                            if (!size) break;
+                            DWORD prot = mbi.Protect & 0xFF;
+                            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & PAGE_GUARD) &&
+                                (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE) &&
+                                (g_evFindFull || size <= 0x100000)) {
+                                for (SIZE_T off = 0; off < size && n < 200; off += CHUNK) {
+                                    size_t rd = (size - off) < CHUNK ? (size - off) : CHUNK;
+                                    unsigned char* blk = p + off;
+                                    if (!mc::read_bytes(blk, buf, rd)) continue;
+                                    size_t q = 0;
+                                    while (q + 2 <= rd && n < 200) {
+                                        unsigned char* hit = (unsigned char*)memchr(buf + q, lo, rd - q);
+                                        if (!hit) break;
+                                        size_t pos = (size_t)(hit - buf);
+                                        if (pos + 1 < rd && hi == buf[pos + 1] && ev_match_at(buf, rd, pos, anch, nch))
+                                            addrs[n++] = (unsigned long long)(blk + pos);
+                                        q = pos + 2;
+                                    }
+                                }
+                            }
+                            p += size;
+                        }
+                        free(buf);
+                    }
+                    char ts[32] = {0};
+                    SYSTEMTIME st; GetLocalTime(&st);
+                    _snprintf_s(ts, sizeof(ts), _TRUNCATE, "%04d-%02d-%02d %02d:%02d:%02d",
+                                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                    char out[8192];
+                    int o = _snprintf_s(out, sizeof(out), _TRUNCATE,
+                                        "{\"ts\":\"%s\",\"n\":%d,\"ms\":%lu,\"addrs\":[",
+                                        ts, n, (unsigned long)(GetTickCount() - t0));
+                    for (int i = 0; i < n && o < (int)sizeof(out) - 32; ++i)
+                        o += _snprintf_s(out + o, sizeof(out) - o, _TRUNCATE, "%s\"0x%llx\"", i ? "," : "", addrs[i]);
+                    _snprintf_s(out + o, sizeof(out) - o, _TRUNCATE, "]}");
+                    write_text_file(mp("run\\ev_cands.json"), out);
+                    logf("evfind: n=%d ms=%lu nch=%d", n, (unsigned long)(GetTickCount() - t0), nch);
+                    free(anch);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("evfind: fault"); }
+    InterlockedExchange(&g_evFindBusy, 0);
+    return 0;
+}
+
 // 2026-12-08 20:0x：优先用 hook 缓存的 WorldEvent（vptr 校验 + stage 校验），失效才全内存扫。
 static void* get_world_event(int wantStage) {
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
@@ -4645,6 +4909,10 @@ static void event_choose_native(int k) {
     long long n = (long long)((long long)end - (long long)begin) / 0xF0;
     if (!begin || k < 0 || k >= n) { logf("eventnat: k=%d invalid begin=%llx n=%lld", k, begin, n); return; }
     unsigned long long opt = begin + (unsigned long long)k * 0xF0;
+    // 2026-12-09：防双 roll——ev+0x100 已被设过且 SWF 尚未推进时，重复调用不再 roll
+    unsigned long long cur = 0;
+    mc::read_bytes((char*)ev + 0x100, &cur, 8);
+    if (cur) { logf("eventnat: already picked (ev+100=%llx) -> skip duplicate", cur); return; }
     char oname[64] = {0};
     read_string((const char*)opt, oname, sizeof(oname));
     *(unsigned long long*)((char*)ev + 0x100) = opt;
@@ -4679,7 +4947,7 @@ static void event_choose_native(int k) {
         if (!b) b = find_by("bounds", false);
         if (b && clickable(b)) break;
         b = nullptr;
-        Sleep(200);   // 事件刚切换：按钮对象还没重建成可点状态
+        Sleep(20);   // 2026-12-09：事件切换时按钮重建等待（原 200ms，链事件多次会卡帧）
     }
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
     if (b && base) {
@@ -4687,7 +4955,7 @@ static void event_choose_native(int k) {
         call_button(b, "eventnat", base);
         return;
     }
-    logf("eventnat: no choice button cached -> direct roll (旧路径)");
+    logf("eventnat: no choice button cached -> direct roll（ev+100 已设，重复调用会被挡）");
     if (base) ((void(__fastcall*)(void*))(base + 0x93C380))(ev);
 }
 
@@ -4900,6 +5168,20 @@ static void __fastcall hook_9b6bd0(void* ctx, void* nameStr, void* args, void* r
     }
     if (!strcmp(nm, "setupResult")) g_pickCtx = ctx;
     if (!strcmp(nm, "DoTransition")) { g_doTransCtx = ctx; g_doTransArgs = args; }
+    // 2026-12-09：事件描述文本由 InitDialogText 设置——dump args 结构，准备解文本（禁 OCR/GUI，只能读内存）
+    if (!strcmp(nm, "InitDialogText") && args) {
+        static int dlgDumpN = 0;
+        if (dlgDumpN < 2) {
+            ++dlgDumpN;
+            logf("dlgtext: args=%p", args);
+            for (int off = 0; off < 0x200; off += 0x10) {
+                unsigned long long w0 = 0, w1 = 0;
+                if (!mc::read_bytes((char*)args + off, &w0, 8)) break;
+                mc::read_bytes((char*)args + off + 8, &w1, 8);
+                logf("dlgtext +%03X: %016llx %016llx", off, w0, w1);
+            }
+        }
+    }
     // 空名 callnative 是「点选项」的关键（roll 触发）；记录调用者看 SWF 二次触发从哪来
     logf("obs: avm2 callnative name=%s ctx=%p args=%p caller_rva=%llx", nm, ctx, args,
          (ret && base) ? (unsigned long long)ret - base : 0);
@@ -5317,7 +5599,17 @@ static void event_next_click() {
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
     if (!base) { logf("next_click: no base"); return; }
     void* btn = g_evNextBtn;
-    if (!btn) { logf("next_click: no btn (result page not reached)"); return; }
+    if (!btn) {
+        // 2026-12-09：工厂 hook 未触发时 g_evNextBtn 恒空——dump 按钮缓存帮找「然后呢」真名
+        char names[512] = {0};
+        int o = 0;
+        for (int i = 0; i < g_btnN && o < (int)sizeof(names) - 32; ++i) {
+            if (!g_btnCache[i].ptr) continue;
+            o += _snprintf_s(names + o, sizeof(names) - o, _TRUNCATE, "%s%s", o ? "," : "", g_btnCache[i].name);
+        }
+        logf("next_click: no btn (result page not reached) cache=[%s]", names);
+        return;
+    }
     void* clo = nullptr; unsigned long long vt = 0; void* e = nullptr;
     if (!mc::read_bytes((char*)btn + 0x98, &clo, 8) || !clo) { logf("next_click: stale btn"); g_evNextBtn = nullptr; return; }
     mc::read_bytes(clo, &vt, 8);
@@ -5995,11 +6287,19 @@ static void menu_goto_call(unsigned long long base) {    if (!g_gotoRcx) { logf(
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("menu_goto: fault"); }
 }
 static void menu_cb_call(unsigned long long base) {
-    if (!g_menuPlayBtn) { logf("menu_cb: no btn (click 开始 once)"); return; }
-    void* impl = *(void**)((char*)g_menuPlayBtn + 0xF0);   // 按钮 +0xF0 = std::function 的 _Myimpl
+    void* btn = g_menuPlayBtn;
+    if (!btn) {
+        // 2026-12-09：注入晚于主菜单创建时 g_menuPlayBtn 为空——从按钮缓存兜底找 btn_play
+        for (int i = 0; i < g_btnN; ++i) {
+            if (g_btnCache[i].ptr && !strcmp(g_btnCache[i].name, "btn_play")) { btn = g_btnCache[i].ptr; break; }
+        }
+        if (btn) logf("menu_cb: fallback btn_play=%p", btn);
+        else { logf("menu_cb: no btn (click 开始 once)"); return; }
+    }
+    void* impl = *(void**)((char*)btn + 0xF0);   // 按钮 +0xF0 = std::function 的 _Myimpl
     if (!impl) { logf("menu_cb: impl null"); return; }
     void** vt = *(void***)impl;
-    logf("menu_cb: btn=%p impl=%p vt=%p vt2=%p vt3=%p", g_menuPlayBtn, impl, vt, vt ? vt[2] : nullptr, vt ? vt[3] : nullptr);
+    logf("menu_cb: btn=%p impl=%p vt=%p vt2=%p vt3=%p", btn, impl, vt, vt ? vt[2] : nullptr, vt ? vt[3] : nullptr);
     if (!vt) return;
     __try { ((void(__fastcall*)(void*))(vt[2]))(impl); }   // _Do_call（0x1C6100，lambda_1）
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("menu_cb: fault"); }
@@ -6112,10 +6412,10 @@ static void open_chest() {
     logf("chest: btn=%p", g_chestBtn);
     call_button(g_chestBtn, "chest", base);
 }
-static void event_skip() {
+static void event_skip(int waitMs) {
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
     if (!base) { logf("event_skip: no base"); return; }
-    Sleep(600);   // 2026-12-08 20:2x：等结果界面 skip 按钮重建（之前点旧对象 impl=0、不生效）
+    if (waitMs > 0) Sleep(waitMs);   // 2026-12-09：等待可配（event_auto 传 0，自己等 1.5s；手动默认 600）
     if (!g_skipBtn) { logf("event_skip: no button captured (open event result first)"); return; }
     logf("event_skip: btn=%p", g_skipBtn);
     call_button(g_skipBtn, "event_skip", base);
@@ -6142,10 +6442,16 @@ static void write_game_state(const char* json) {
 // ---- 检测器（每个只写自己的 sub；返回 true = 已写）----
 typedef bool (*DetProbe)(char* sub, size_t n);
 
+static int g_stateNext = 0;   // 2026-12-09：事件「然后呢」按钮可用（ev+0x1A58 非空）
 static bool det_event(char* sub, size_t n) {
     void* ev = g_worldEvent;
+    g_stateNext = 0;
     if (!ev) { _snprintf_s(sub, n, _TRUNCATE, "?"); return true; }
     int stage = 0; mc::read_bytes((char*)ev + 0xF8, &stage, 4);
+    // 2026-12-09：先用 ev+0x1A58 判「有没有然后呢」；next_click 失败时 event_auto 会转 skip（并 dump 按钮缓存找真名）
+    unsigned long long nb = 0;
+    mc::read_bytes((char*)ev + 0x1A58, &nb, 8);
+    g_stateNext = nb ? 1 : 0;
     bool panel = false;
     for (int i = 0; i < g_btnN; ++i) {
         if (!g_btnCache[i].ptr) continue;
@@ -6214,8 +6520,8 @@ static void state_report(bool quiet) {
     else if (!strcmp(sc, "SAVESEL")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "menu_slot2");
     char ex[900];
     _snprintf_s(ex, sizeof ex, _TRUNCATE,
-        "{\"scene\":\"%s\",\"sub\":\"%s\",\"paused\":%d,\"transitioning\":%d,\"actions\":\"%s\"}",
-        sc, sub, paused, transitioning, acts);
+        "{\"scene\":\"%s\",\"sub\":\"%s\",\"paused\":%d,\"transitioning\":%d,\"next\":%d,\"actions\":\"%s\"}",
+        sc, sub, paused, transitioning, g_stateNext, acts);
     static char lastJson[900] = {0};
     if (strcmp(lastJson, ex) != 0) {   // 2026-12-09：内容不变不写（写盘 = 状态变化时）
         memcpy(lastJson, ex, sizeof(lastJson));
@@ -6224,6 +6530,15 @@ static void state_report(bool quiet) {
     if (!quiet) logf("state: scene=%s sub=%s paused=%d actions=[%s]", sc, sub, paused, acts);
 }
 
+// 2026-12-09 21:3x：过渡期（DoTransition 后 500ms）不执行的操作 UI 对象命令——
+// pick/点按钮会碰到正在换/销毁的对象（21:21 升级选卡崩溃）。命令已被读走，调用方靠重试再来。
+static bool is_ui_op_cmd(const char* c) {
+    return !strcmp(c, "__btn__") || !strcmp(c, "__btn_full__") ||
+           !strcmp(c, "__event_choose_native__") || !strcmp(c, "__event_skip__") ||
+           !strcmp(c, "__event_next_click__") || !strcmp(c, "__lvlup_pick__") ||
+           !strcmp(c, "__lvlup_finish__") || !strcmp(c, "__chest_open__") ||
+           !strcmp(c, "__shop_buy__") || !strcmp(c, "__shop_exit__");
+}
 static volatile LONG g_pollBusy = 0;
 struct PollBusyGuard {
     volatile LONG* p; bool ok;
@@ -6263,6 +6578,11 @@ static void poll_console_cmd() {
         if (GetFileAttributesExA(CONSOLE_CMD_FILE, GetFileExInfoStandard, &fad2)) g_cmdMtime = fad2.ftLastWriteTime;
     }
     if (!ln) return;
+    // 2026-12-09 21:3x：场景过渡中跳过 UI 操作类命令（防 pick/点按钮碰到换屏中的对象）。
+    if (g_tickSceneChange && GetTickCount() - g_tickSceneChange <= 500 && is_ui_op_cmd(lines[0])) {
+        logf("cmd: %s skipped (scene transitioning)", lines[0]);
+        return;
+    }
     if (!strcmp(lines[0], "__scanmem__")) {
         scan_mem_ids();
         return;
@@ -6436,8 +6756,10 @@ static void poll_console_cmd() {
         open_chest();
         return;
     }
-    if (!strcmp(lines[0], "__event_skip__")) {   // 2026-12-08：事件结果点 skip
-        event_skip();
+    if (!strcmp(lines[0], "__event_skip__")) {   // 2026-12-08：事件结果点 skip；第二行可选 wait_ms
+        int wait = 600;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &wait);
+        event_skip(wait);
         return;
     }
     if (!strcmp(lines[0], "__event_choose__")) {   // 2026-12-08：点 choiceN 选项按钮
@@ -6450,6 +6772,31 @@ static void poll_console_cmd() {
         int i = 0;
         if (lines[1][0]) sscanf_s(lines[1], "%d", &i);
         event_choose_native(i);
+        return;
+    }
+    if (!strcmp(lines[0], "__scan_ptr__")) {   // 2026-12-09：判活扫描（worker 线程，不再卡主线程）——第二行=逗号分隔候选地址 hex
+        if (InterlockedCompareExchange(&g_scanPtrBusy, 1, 0) == 0) {
+            strncpy_s(g_scanPtrList, lines[1], _TRUNCATE);
+            HANDLE th = CreateThread(nullptr, 0, scan_ptr_thread, nullptr, 0, nullptr);
+            if (th) CloseHandle(th); else InterlockedExchange(&g_scanPtrBusy, 0);
+        } else {
+            logf("scanptr: already running");
+        }
+        return;
+    }
+    if (!strcmp(lines[0], "__ev_addr__")) {   // 2026-12-09：当前 WorldEvent 地址（g_worldEvent 缓存，不扫描）
+        logf("evaddr: 0x%llx", (unsigned long long)g_worldEvent);
+        return;
+    }
+    if (!strcmp(lines[0], "__ev_find__")) {   // 2026-12-09：eventdesc 候选扫描（dll C++，跳过 U+200B）——第二行 small|full，第三行 hex
+        if (InterlockedCompareExchange(&g_evFindBusy, 1, 0) == 0) {
+            InterlockedExchange(&g_evFindFull, !strcmp(lines[1], "full") ? 1 : 0);
+            strncpy_s(g_evFindHex, lines[2], _TRUNCATE);
+            HANDLE th = CreateThread(nullptr, 0, ev_find_thread, nullptr, 0, nullptr);
+            if (th) CloseHandle(th); else InterlockedExchange(&g_evFindBusy, 0);
+        } else {
+            logf("evfind: already running");
+        }
         return;
     }
     if (!strcmp(lines[0], "__event_state__")) {   // 2026-12-09 00:1x：事件状态机快照（state/options/btns）

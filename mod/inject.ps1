@@ -7,19 +7,11 @@ param(
     [int]$WaitSec = 60
 )
 
-# 默认注入「游戏目录里已安装的 dll」（数据在它旁边）；找不到再退回包内副本。
+# 2026-12-09：不再写死旧目录（AbyssCatSorter-0.1）和固定盘符。
+# 正常由 sorter.ps1 传 -Dll（安装目录的 dll）；未传时退回包内副本，只作兜底。
 if (-not $Dll) {
-    $cands = @(
-        "D:\Steam\steamapps\common\Mewgenics",
-        "C:\Program Files (x86)\Steam\steamapps\common\Mewgenics",
-        "E:\Steam\steamapps\common\Mewgenics",
-        "D:\steam\steamapps\common\Mewgenics"
-    )
-    foreach ($c in $cands) {
-        $p = Join-Path $c "mewobs_mod\AbyssCatSorter-0.1\AbyssCatSorter.dll"
-        if (Test-Path $p) { $Dll = $p; break }
-    }
-    if (-not $Dll) { $Dll = Join-Path $PSScriptRoot "..\AbyssCatSorter.dll" }
+    $Dll = Join-Path $PSScriptRoot "..\AbyssCatSorter.dll"
+    Write-Output "warning: -Dll not provided; using package copy: $Dll"
 }
 
 $ErrorActionPreference = 'Stop'
@@ -79,5 +71,10 @@ while ((Get-Date) -lt $deadline) {
 if (-not $proc) { throw "no live Mewgenics window (waited ${WaitSec}s); zombie processes are ignored" }
 Start-Sleep -Seconds 2   # 让游戏把主模块/线程起来
 $rc = [Inj]::Inject($proc.Id, $full)
-if ($rc -ne 0) { throw "inject failed rc=$rc (pid=$($proc.Id))" }
+if ($rc -ne 0) {
+    if ($rc -eq -1) {
+        throw "inject failed rc=-1 (OpenProcess): 打不开游戏进程。常见原因：Steam/游戏以管理员运行 → 右键 launch.bat「以管理员身份运行」；或杀毒软件拦截注入 → 把 AbyssCatSorter.dll / inject.ps1 加白名单。(pid=$($proc.Id))"
+    }
+    throw "inject failed rc=$rc (pid=$($proc.Id))"
+}
 Write-Output "injected: $full -> pid=$($proc.Id)"

@@ -4,7 +4,7 @@
 #   -Action: start | inject | check | reinject | uninstall | menu (default)
 #   -Lang:   zh (default) | en
 
-param([string]$Action = "menu", [string]$Lang = "zh", [switch]$AllowUnknownBuild)
+param([string]$Action = "menu", [string]$Lang = "zh", [switch]$AllowUnknownBuild, [string]$GameDir = "")
 
 # 已知兼容的 1.2 buildid（2026-12-08 更新：beta 分支 27136843 → 27215874）
 # 游戏更新后加一行；别退回单值比较——beta 分支 buildid 会变。
@@ -19,6 +19,16 @@ function T([string]$zh, [string]$en) { if ($Lang -eq "en") { $en } else { $zh } 
 
 function Get-GameDir {
     # 覆盖尽可能多的安装情况：注册表 → 全盘常见路径 → libraryfolders.vdf（Steam 库可在任意盘）。
+    # 2026-12-09 修复社区 bug：必须命中含 Mewgenics.exe 的目录，否则 C 盘残留空目录会先被选中（D 盘游戏装到 C 盘）。
+    if ($GameDir) {
+        try {
+            $g = (Resolve-Path $GameDir -ErrorAction Stop).Path
+            if (Test-Path (Join-Path $g 'Mewgenics.exe')) { return $g }
+            Write-Host (T "指定的游戏目录里没有 Mewgenics.exe：$g" "The given game folder has no Mewgenics.exe: $g") -ForegroundColor Yellow
+        } catch {
+            Write-Host (T "指定的游戏目录不存在：$GameDir" "The given game folder does not exist: $GameDir") -ForegroundColor Yellow
+        }
+    }
     $cands = New-Object System.Collections.Generic.List[string]
     foreach ($root in @('HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam')) {
         try {
@@ -45,7 +55,7 @@ function Get-GameDir {
         } catch { }
     }
     foreach ($c in ($cands | Select-Object -Unique)) {
-        if (Test-Path $c) { return (Resolve-Path $c).Path }
+        if (Test-Path (Join-Path $c 'Mewgenics.exe')) { return (Resolve-Path $c).Path }
     }
     return $null
 }
@@ -135,6 +145,9 @@ function Invoke-Inject {
     $out = $out.Trim()
     if ($out) { Write-Host $out }
     if ($out -notmatch "injected:") {
+        if ($out -match "rc=-1") {
+            Write-Host (T "注入失败 rc=-1：OpenProcess 打不开游戏进程。常见原因：① Steam/游戏以管理员运行 → 右键 launch.bat「以管理员身份运行」；② 杀毒软件拦截注入 → 把 AbyssCatSorter.dll / inject.ps1 加白名单。" "Injection failed rc=-1: OpenProcess could not open the game process. Common causes: (1) Steam/game runs as administrator -> right-click launch.bat and Run as administrator; (2) antivirus blocks injection -> allow AbyssCatSorter.dll / inject.ps1.") -ForegroundColor Yellow
+        }
         throw (T "注入没有成功（游戏可能还没进主菜单）。稍等几秒再试，或选 3 自检看状态。" "Injection failed (the game may not be at the main menu yet). Wait a few seconds and retry, or choose 3 to check.")
     }
     # 2026-12-08：inject.ps1 报 injected 只代表 CreateRemoteThread 成功，不代表 dll 加载成功；
@@ -166,7 +179,7 @@ function Invoke-Uninstall {
 
 function Invoke-Install {
     $game = Get-GameDir
-    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录" "Mewgenics game folder not found") }
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录（目录里要有 Mewgenics.exe）。确认 Steam 安装位置，或加 -GameDir <游戏目录> 指定。" "Mewgenics game folder not found (a folder containing Mewgenics.exe). Check your Steam install, or pass -GameDir <game folder>.") }
     $proc = Get-Game
     if ($proc) { throw (T "游戏正在运行（pid=$($proc.Id)）。请先关闭游戏再安装，否则文件被占用。" "Game is running (pid=$($proc.Id)). Close it before installing, or files stay locked.") }
     $dst = Join-Path $game "mewobs_mod\AbyssCatSorter"
@@ -205,7 +218,7 @@ function Start-GameAndInject {
     if (-not (Test-GameBuild)) { return }
     Ensure-Abilities
     $game = Get-GameDir
-    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录（需要先运行安装程序）" "Mewgenics game folder not found (run the installer first)") }
+    if (-not $game) { throw (T "找不到 Mewgenics 游戏目录（需要先运行安装程序；目录里要有 Mewgenics.exe，或加 -GameDir 指定）" "Mewgenics game folder not found (run the installer first; the folder must contain Mewgenics.exe, or pass -GameDir)") }
     $proc = Get-Game
     if (-not $proc) {
         Write-Host (T "游戏未运行，通过 Steam 启动..." "Game not running; launching through Steam...")

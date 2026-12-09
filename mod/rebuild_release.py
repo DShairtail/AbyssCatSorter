@@ -15,19 +15,71 @@ PROBE = r'E:\dsh\common_work\mewgenics\code\probe'
 
 RUN_FILES = ['abilities_catalog.json', 'live_tables.json', 'mutation_stats.json']
 
-NEXUS_README = """# Abyss Cat Sorter — Nexus shell package
+NEXUS_README = r'''# Abyss Cat Sorter — Nexus package (data + docs)
 
-This archive contains the in-game data tables and docs only.
-The native DLL and the portable Python runtime are distributed on GitHub
-(link on the mod page). Download the full package there, then follow its
-install instructions. This shell keeps the Nexus page downloadable while
-the executable bits stay off Nexus.
+This is the Nexus shell for Abyss Cat Sorter @VERSION@. Nexus' automated scanner
+quarantines native DLLs, so the playable package lives on GitHub.
+This archive contains only the in-game data tables and this guide — the DLL
+and the portable Python runtime are NOT included here.
 
-# Abyss Cat Sorter — Nexus 壳包
+## 1. Get the full package (@VERSION@)
 
-本包只含游戏内数据表与说明。DLL 与便携 Python 运行时在 GitHub 发布
-（链接见 mod 页）。请到 GitHub 下载完整包并按其中说明安装。
-"""
+https://github.com/DShairtail/AbyssCatSorter/releases/latest
+
+Download the latest release. The asset is AbyssCatSorter-@VERSION@.zip
+(if the release is newer than this shell, use that one — the shell's data
+is a snapshot of the same version).
+
+## 2. Requirements
+
+- Mewgenics on Steam, in the beta branch "1.2":
+  Steam -> right-click Mewgenics -> Properties -> Betas -> select 1.2.
+- Windows 10/11.
+
+## 3. Install
+
+1. Extract AbyssCatSorter-@VERSION@.zip.
+2. Double-click AbyssCatSorter-@VERSION@\AbyssCatSorter\install.bat
+   (it copies the mod into <game>\mewobs_mod\AbyssCatSorter and reads your save).
+3. Double-click launch.bat (Chinese UI) or launch_EN.bat (English UI), press 1.
+4. In the game's house screen, press F8.
+
+## 4. If install.bat does not run
+
+- Manual: copy everything from the extracted AbyssCatSorter\ folder into
+  <game>\mewobs_mod\AbyssCatSorter\, then run
+  tools\python\python.exe tools\house_abilities.py,
+  then (game running) powershell -ExecutionPolicy Bypass -File tools\inject.ps1.
+- Antivirus: allow AbyssCatSorter.dll and inject.ps1, or whitelist the game folder.
+- "Windows protected your PC": More info -> Run anyway (SmartScreen, not a virus).
+- "Internet security blocked files": right-click the zip -> Properties ->
+  Unblock -> Extract again.
+
+## 5. Uninstall
+
+Double-click <game>\mewobs_mod\AbyssCatSorter\uninstall.bat. It removes only
+this mod folder.
+
+---
+
+# 中文说明
+
+这是 Nexus 壳包：只含游戏内数据表和说明。Nexus 的自动扫描会隔离 native DLL，
+所以 DLL 和便携 Python 放在 GitHub 的完整包里，不在这个压缩包内。
+
+1. 从 https://github.com/DShairtail/AbyssCatSorter/releases/latest 下载最新完整包
+   （AbyssCatSorter-@VERSION@.zip；如果 Release 上有更新的版本，用更新的）。
+2. Steam 里右键 Mewgenics -> 属性 -> 测试版，切到 1.2。
+3. 解压完整包，双击 AbyssCatSorter-@VERSION@\AbyssCatSorter\install.bat。
+4. 双击 launch.bat（中文）或 launch_EN.bat（英文），按 1。
+5. 进游戏家园，按 F8。
+
+安装不了：把解压出的 AbyssCatSorter 文件夹全部内容复制到
+<游戏目录>\mewobs_mod\AbyssCatSorter\，再跑 tools\python\python.exe tools\house_abilities.py，
+然后（游戏开着）跑 tools\inject.ps1。
+杀软拦截 / 「已保护你的电脑」是误报或下载标记，选「仍要运行」或加白名单。
+卸载：双击 <游戏目录>\mewobs_mod\AbyssCatSorter\uninstall.bat。
+'''
 
 
 def build_nexus():
@@ -43,8 +95,8 @@ def build_nexus():
         shutil.copy(os.path.join(PROBE, 'run', f), os.path.join(run, f))
     shutil.copytree(os.path.join(PROBE, 'run', 'i18n'), os.path.join(run, 'i18n'))
 
-    with open(os.path.join(out, 'NEXUS_README.md'), 'w', encoding='utf-8') as fp:
-        fp.write(NEXUS_README)
+    with open(os.path.join(out, 'INSTALL.txt'), 'w', encoding='utf-8') as fp:
+        fp.write(NEXUS_README.replace('@VERSION@', VERSION))
     with open(os.path.join(out, 'VERSION'), 'w', encoding='utf-8') as fp:
         fp.write(VERSION + '\n')
 

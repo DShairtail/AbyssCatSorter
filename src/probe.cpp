@@ -162,6 +162,7 @@ static const char* const RM_CLASS_NAMES[13] = {
 };
 static void read_collar_offer();   // 定义在后面（poll_console_cmd 前）；snap_thread 会先用到
 static void scene_watch();         // 场景变化事件（2026-12-06）
+static void state_report(bool quiet);   // 2026-12-09 状态机：scene_watch 每 500ms 兜底写 game_state.json
 static void read_rogue_state();
 static void poll_rogue_state();    // 定义在 read_rogue_state 后；hook_frame/init_thread 调用
 
@@ -304,7 +305,7 @@ static void write_text_file(const char* path, const char* text) {    FILE* f = n
 
 // 场景状态：hook/命令写入 run/scene_state.json，外部只读文件（2026-11-29）
 // 1.2 场景判据（2026-12-06）：屏幕对象按需创建、旧静态槽失效——用各屏 update 的最近 tick。
-static volatile DWORD g_tickHouse = 0, g_tickEquip = 0, g_tickMap = 0, g_tickLevel = 0, g_tickClass = 0;
+static volatile DWORD g_tickHouse = 0, g_tickEquip = 0, g_tickMap = 0, g_tickLevel = 0, g_tickClass = 0, g_tickEvent = 0, g_tickShop = 0, g_tickSavesel = 0, g_tickSceneChange = 0;
 static void write_scene_state(const char* scene) {
     SYSTEMTIME st; GetLocalTime(&st);
     char buf[256];
@@ -3034,17 +3035,22 @@ static void probe_scene() {
 // 家园 House::update(0x1EE5A0)、装备 InventoryScreen2 slot10(0x35AF00)、地图 MapScreen slot10(0x39E740)、
 // 升级 LevelUpScreen slot9(0x392460) 各自在 hook 里刷新时间戳；2 秒内有 tick = 当前屏。
 // 战斗另有 g_battleActive（NextTurn/Apply 维护），优先级最高。
+static bool ev_alive();
 static void* g_lastInv = nullptr;
 static void* g_lastMap = nullptr;
 static void* g_lastHouse = nullptr;
 static const char* scene_now() {
     DWORD now = GetTickCount();
     if (g_battleActive) return "BATTLE";
+    if (g_tickEvent && now - g_tickEvent <= 10000) return "EVENT";
+    if (ev_alive()) return "EVENT";
     if (g_tickLevel && now - g_tickLevel <= 2000) return "LEVELUP";
     if (g_tickClass && now - g_tickClass <= 2000) return "CLASS_CHOOSER";
+    if (g_tickShop && now - g_tickShop <= 10000) return "SHOP";
     if (g_tickMap && now - g_tickMap <= 2000) return "MAP";
     if (g_tickEquip && now - g_tickEquip <= 2000) return "LOADOUT";
     if (g_tickHouse && now - g_tickHouse <= 2000) return "HOME";
+    if (g_tickSavesel && now - g_tickSavesel <= 2000) return "SAVESEL";
     return "OTHER";
 }
 static void scene_watch() {
@@ -3056,12 +3062,17 @@ static void scene_watch() {
     };
     void* house = qw(base + SLOT_HOUSE_INV_12);
     void* invp = nullptr, *mapp = nullptr;
+    // 2026-12-09 状态机：每 500ms 写一次 game_state.json（客户端直接读文件，不用发命令）
+    static DWORD lastStateWrite = 0;
+    DWORD nowMs = GetTickCount();
+    if (nowMs - lastStateWrite >= 500) { lastStateWrite = nowMs; state_report(true); }
     // 1.2 旧槽（0x13F9450/0x13E2F70）已失效；先留空，靠 tick 判屏。
     const char* sc = scene_now();
     static char lastScene[16] = {0};
     if (house == g_lastHouse && !strcmp(sc, lastScene)) return;
     g_lastHouse = house;
     strcpy_s(lastScene, sc);
+    g_tickSceneChange = GetTickCount();   // 2026-12-09 状态机：场景切换打点（transitioning）
     char ex[256];
     _snprintf_s(ex, sizeof(ex), _TRUNCATE,
                 "\"scene\":\"%s\",\"inv\":\"%p\",\"map\":\"%p\",\"house\":\"%p\"", sc, invp, mapp, house);
@@ -4486,6 +4497,13 @@ static void dump_units() {
 // 2026-12-08 20:0x：WorldEvent 实例缓存——hook_ev_roll/apply 的 evt 参数就是它，
 // 替代每次事件操作都全内存扫 2GB（scan_world_event）。
 static void* g_worldEvent = nullptr;
+// 2026-12-09 状态机：WorldEvent 缓存仍有效（vptr 校验）。事件回收后 vptr 不匹配 → 不再判 EVENT。
+static bool ev_alive() {
+    if (!g_worldEvent) return false;
+    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long vp = 0;
+    return base && mc::read_bytes(g_worldEvent, &vp, 8) && vp == base + 0xF3D8D8;
+}
 static void* g_evNextBtn = nullptr;   // 2026-12-08 20:4x：「然后呢」按钮缓存（hook_btn_factory 写、hook_ev_init 清、__event_next_click__ 用）
 static void* scan_world_event(int wantStage) {
     unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
@@ -5213,6 +5231,7 @@ static void __fastcall hook_ev_init(void* self, const void* nameStr, bool arg) {
         logf("event: init name=%s", nm);
         g_evNextBtn = nullptr;   // 2026-12-08 20:4x：换事件 → 「然后呢」按钮缓存作废
         g_evLifeTick = GetTickCount();   // 2026-12-09：事件生命周期打点（取选项按钮只认这之后创建的）
+        g_tickEvent = GetTickCount();    // 2026-12-09 状态机：事件场景 tick（scene_now 用）
         // 2026-12-08 20:1x：事件出现就后台预扫 WorldEvent（不阻塞帧），pick 时直接命中。
         if (InterlockedCompareExchange(&g_evScanBusy, 1, 0) == 0) {
             HANDLE th = CreateThread(nullptr, 0, ev_scan_thread, nullptr, 0, nullptr);
@@ -5438,6 +5457,11 @@ static void __fastcall hook_enter_node(void* ms, void* node) {
     write_text_file(mp("run\\enter_node_diag.json"), extra);
     logf("obs: enterNode ms=%p node=%p caller_rva=%llx 1E8=%d 4B0=%d",
          ms, node, (ret && base) ? (unsigned long long)ret - base : 0, b1, b2);
+    if (node) {
+        int ntype = 0;
+        mc::read_bytes((char*)node + 0x158, &ntype, 4);
+        if (ntype == 12) g_tickShop = GetTickCount();   // 2026-12-09 状态机：进商店节点（类型 12）
+    }
     // 2026-12-08 23:4x：EnterNode 会清空 node+0x50（节点名），而事件切换 0x3B2850（写 +0x6D8=0xB 后读
     // [closure.node]+0x50）与换图 0x3A7800 都读它——名字空 → 事件名空 → 黑屏（StacyMutant1 实测）。
     // 先缓存、返回后写回（SSO，长度 <16）。
@@ -6105,6 +6129,101 @@ static void event_choose(int i) {
     logf("event_choose: btn[%d]=%p", i, g_choiceBtns[i]);
     call_button(g_choiceBtns[i], "event_choose", base);
 }
+// 2026-12-09 游戏状态机骨架（P1）：聚合已有信号 → {scene, sub, paused, actions}，写 run/game_state.json。
+// 只读，不改行为；检测器边界按 dst data/game-state-machine-design.md 的 Detector 表留好。
+static void write_game_state(const char* json) {
+    const char* path = mp("run\\game_state.json");
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", json);
+    fclose(f);
+}
+
+// ---- 检测器（每个只写自己的 sub；返回 true = 已写）----
+typedef bool (*DetProbe)(char* sub, size_t n);
+
+static bool det_event(char* sub, size_t n) {
+    void* ev = g_worldEvent;
+    if (!ev) { _snprintf_s(sub, n, _TRUNCATE, "?"); return true; }
+    int stage = 0; mc::read_bytes((char*)ev + 0xF8, &stage, 4);
+    bool panel = false;
+    for (int i = 0; i < g_btnN; ++i) {
+        if (!g_btnCache[i].ptr) continue;
+        long long age = (long long)g_btnCache[i].born - (long long)g_evLifeTick;
+        const char* nm = g_btnCache[i].name;
+        if ((!strncmp(nm, "spell", 5) || !strncmp(nm, "passive", 7)) && age >= 0 && age <= 600) { panel = true; break; }
+    }
+    _snprintf_s(sub, n, _TRUNCATE, "%s", panel ? "panel" : (stage > 0 ? "settled" : "choose"));
+    return true;
+}
+static bool det_map(char* sub, size_t n) {
+    void* ms = g_mapScreen;
+    int inNode = 0;
+    if (ms) inNode = (int)(*(unsigned char*)((char*)ms + 0x1E8)) & 1;
+    _snprintf_s(sub, n, _TRUNCATE, "%s", inNode ? "in_node" : "play");
+    return true;
+}
+static bool det_levelup(char* sub, size_t n) {
+    _snprintf_s(sub, n, _TRUNCATE, "%s", g_lvlupSelf ? "choose" : "?");
+    return true;
+}
+static bool det_shop(char* sub, size_t n) {
+    _snprintf_s(sub, n, _TRUNCATE, "%s", g_shopCache ? "browse" : "?");
+    return true;
+}
+static bool det_home(char* sub, size_t n) {
+    _snprintf_s(sub, n, _TRUNCATE, "%s", g_house ? "view" : "?");
+    return true;
+}
+
+struct Detector { const char* id; const char* scene; DetProbe probe; };
+static const Detector g_detectors[] = {
+    { "event",   "EVENT",   det_event },
+    { "map",     "MAP",     det_map },
+    { "levelup", "LEVELUP", det_levelup },
+    { "shop",    "SHOP",    det_shop },
+    { "home",    "HOME",    det_home },
+};
+
+static void det_sub(char* sub, size_t n, const char* sc) {
+    _snprintf_s(sub, n, _TRUNCATE, "-");
+    for (const Detector& d : g_detectors) {
+        if (d.scene && strcmp(d.scene, sc)) continue;
+        if (d.probe(sub, n)) return;
+    }
+}
+
+static void state_report(bool quiet) {
+    const char* sc = scene_now();
+    char sub[32] = {0};
+    det_sub(sub, sizeof sub, sc);
+    void* dir = g_inputMgr;
+    int paused = dir ? (int)*(unsigned char*)((char*)dir + 0xC0) : -1;
+    int transitioning = (g_tickSceneChange && GetTickCount() - g_tickSceneChange <= 500) ? 1 : 0;
+    char acts[160] = {0};
+    if (paused == 1) _snprintf_s(acts, sizeof acts, _TRUNCATE, "resume,pause_menu");
+    else if (!strcmp(sc, "EVENT")) {
+        if (!strcmp(sub, "panel")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "btn spellN,btn passiveN,event_skip");
+        else if (!strcmp(sub, "settled")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "event_skip");
+        else _snprintf_s(acts, sizeof acts, _TRUNCATE, "event_choose_native");
+    } else if (!strcmp(sc, "MAP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "enter_node2,map_refresh");
+    else if (!strcmp(sc, "LEVELUP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "lvlup_pick,lvlup_finish");
+    else if (!strcmp(sc, "SHOP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "shop_buy,shop_exit");
+    else if (!strcmp(sc, "HOME")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "house_view,close_drawer");
+    else if (!strcmp(sc, "MENU")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "menu_cb");
+    else if (!strcmp(sc, "SAVESEL")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "menu_slot2");
+    char ex[900];
+    _snprintf_s(ex, sizeof ex, _TRUNCATE,
+        "{\"scene\":\"%s\",\"sub\":\"%s\",\"paused\":%d,\"transitioning\":%d,\"actions\":\"%s\"}",
+        sc, sub, paused, transitioning, acts);
+    static char lastJson[900] = {0};
+    if (strcmp(lastJson, ex) != 0) {   // 2026-12-09：内容不变不写（写盘 = 状态变化时）
+        memcpy(lastJson, ex, sizeof(lastJson));
+        write_game_state(ex);
+    }
+    if (!quiet) logf("state: scene=%s sub=%s paused=%d actions=[%s]", sc, sub, paused, acts);
+}
+
 static volatile LONG g_pollBusy = 0;
 struct PollBusyGuard {
     volatile LONG* p; bool ok;
@@ -6195,6 +6314,10 @@ static void poll_console_cmd() {
     }
     if (!strcmp(lines[0], "__scene__")) {
         probe_scene();
+        return;
+    }
+    if (!strcmp(lines[0], "__state__")) {   // 2026-12-09 游戏状态机骨架（只读，写 run/game_state.json）
+        state_report(false);
         return;
     }
     if (!strcmp(lines[0], "__equip_map__")) {
@@ -7135,6 +7258,7 @@ static void __fastcall hook_menu_goto(void* a1, void* a2, void* a3, void* a4) {
 static void __fastcall hook_savesel_init(void* a1, void* a2, void* a3, void* a4) {
     g_menuInitRcx = a1; g_menuInitRdx = a2;
     logf("menu: init rcx=%p rdx=%p r8=%p r9=%p", a1, a2, a3, a4);
+    g_tickSavesel = GetTickCount();   // 2026-12-09 状态机：存档选择页
     if (g_saveSelInitOrig)
         ((void(__fastcall*)(void*, void*, void*, void*))g_saveSelInitOrig)(a1, a2, a3, a4);
 }

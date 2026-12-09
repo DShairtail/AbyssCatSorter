@@ -199,6 +199,45 @@ static bool install_wndproc() {
     return g_old_wndproc != nullptr;
 }
 
+// --- 字体/UI 缩放（2026-12-08，带鱼要求：设置里选字体大小，UI 同步缩放） ----------
+static ImGuiStyle g_baseStyle;   // 基准 style（未缩放）
+static const char* kFontCandidates[] = {
+    "C:\\Windows\\Fonts\\msyh.ttc",   // 微软雅黑（中文语言包）
+    "C:\\Windows\\Fonts\\msyhbd.ttc",
+    "C:\\Windows\\Fonts\\simsun.ttc", // 宋体
+    "C:\\Windows\\Fonts\\simhei.ttf", // 黑体（旧/精简映像）
+};
+// 按缩放重建字体图集（当前 imgui 支持动态图集：Fonts->Build() 后 backend 自动换纹理）。
+static void load_fonts(float scale) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    const float size = 17.0f * scale;
+    for (const char* fp : kFontCandidates) {
+        if (GetFileAttributesA(fp) == INVALID_FILE_ATTRIBUTES) continue;
+        ImFont* f = io.Fonts->AddFontFromFileTTF(fp, size, nullptr, io.Fonts->GetGlyphRangesChineseFull());
+        if (f) { logf("overlay: font %s loaded (%.0fpx)", fp, size); return; }
+    }
+    io.Fonts->AddFontDefault();
+    logf("overlay: no CJK font found (tried msyh/simsun/simhei), fallback default");
+}
+// 应用字体/UI 缩放：重建字体 + style.ScaleAllSizes + 面板窗口尺寸按比例。
+void apply_ui_scale(float s) {
+    if (s < 0.75f) s = 0.75f;
+    if (s > 2.0f) s = 2.0f;
+    if (fabsf(s - g_uiScale) < 0.001f) return;
+    const float ratio = s / g_uiScale;
+    g_uiScale = s;
+    load_fonts(g_uiScale);
+    ImGui::GetIO().Fonts->Build();
+    ImGuiStyle st = g_baseStyle;
+    st.ScaleAllSizes(g_uiScale);
+    ImGui::GetStyle() = st;
+    g_panel.expandedSize.x *= ratio;
+    g_panel.expandedSize.y *= ratio;
+    g_leftWidth *= ratio;
+    logf("overlay: ui scale %.2f (font %.0fpx)", s, 17.0f * s);
+}
+
 // --- ImGui 初始化 -------------------------------------------------------------
 static bool init_imgui() {
     if (g_imgui_ready) return true;
@@ -217,15 +256,15 @@ static bool init_imgui() {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;    // 不写 imgui.ini，面板状态以后自己存
     io.LogFilename = nullptr;
+    g_baseStyle = ImGui::GetStyle();   // 基准 style（apply_ui_scale 从这里缩放）
 
-    const char* font_path = "C:\\Windows\\Fonts\\simhei.ttf";
-    if (GetFileAttributesA(font_path) != INVALID_FILE_ATTRIBUTES) {
-        ImFont* f = io.Fonts->AddFontFromFileTTF(font_path, 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull());
-        if (!f) { io.Fonts->AddFontDefault(); logf("overlay: CJK font load failed, fallback default"); }
-    } else {
-        io.Fonts->AddFontDefault();
-        logf("overlay: simhei.ttf missing, fallback default");
-    }
+    // 2026-12-08：默认语言跟随系统 UI 语言——中文系统才默认中文；英文/其它系统默认 English，
+    // 避免「英文 Windows 没有中文字体 → 中文界面全豆腐块、还找不到设置」。
+    g_lang = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE) ? 0 : 1;
+    if (g_lang) i18n_load(1);
+
+    // 2026-12-08：字体候选链 + 缩放（apply_ui_scale 重建时复用同一函数）。
+    load_fonts(g_uiScale);
 
     if (!ImGui_ImplWin32_Init(g_hwnd)) { logf("overlay: ImGui_ImplWin32_Init failed"); return false; }
     if (!ImGui_ImplOpenGL3_Init("#version 150")) { logf("overlay: ImGui_ImplOpenGL3_Init failed"); return false; }
@@ -242,7 +281,7 @@ static bool init_imgui() {
 static bool dual_slider_v(const char* id, float* lo, float* hi, float vmin, float vmax, float height) {
     ImGui::PushID(id);
     ImVec2 pos = ImGui::GetCursorScreenPos();
-    float w = 64.0f;
+    float w = 64.0f * g_uiScale;
     ImGui::InvisibleButton("##dsv", ImVec2(w, height));
     if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     bool changed = false;
@@ -306,18 +345,25 @@ std::vector<std::string> g_disorders;
 
 // 2026-12-04：面板设置（全局，设置窗口里改；后续新设置项都加在这里）。
 float g_panelAlpha = 1.0f;   // 面板不透明度
+float g_uiScale = 1.0f;      // 字体/UI 缩放（2026-12-08，设置窗口改；1.0 = 17px 基准）
+float g_leftWidth = 470.0f;  // 左栏（条件面板）宽度，可拖分界线调整（2026-12-08）
+// 2026-12-08：字体重建必须在帧边界做——在 draw 中途 Clear/Build 会崩（0xC0000005，overlay disabled）。
+static volatile LONG g_pendingScaleSet = 0;
+static float g_pendingScale = 1.0f;
+void request_ui_scale(float s) { g_pendingScale = s; InterlockedExchange(&g_pendingScaleSet, 1); }
 bool  g_settingsOpen = false;
 int   g_cursorMode = 1;      // 0=始终游戏光标；1=面板内软件光标（默认）
 
-// 杂项：固定存在的一组条件（活/死、性欲、近亲、攻击性、生长期、房间、年龄）。
-MiscEntry g_misc[7] = {
+// 杂项：固定存在的一组条件（活/死、性欲、近亲、攻击性、生长期、房间、年龄、性向）。
+MiscEntry g_misc[8] = {
     {0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, {0, 0, 0}, {false, false, false}, "", false, 80.0f},   // 存活：正常 + 排除死猫
-    {1, 2, 0.0f, 1.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 性欲：默认忽略
-    {2, 2, 0.0f, 1.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 近亲：默认忽略
-    {3, 2, 0.0f, 1.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 攻击性：默认忽略
+    {1, 2, 0.0f, 1.0f, 0.0f, 1.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 性欲：默认忽略（权重 0..1）
+    {2, 2, 0.0f, 1.0f, 0.0f, 1.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 近亲：默认忽略（权重 0..1）
+    {3, 2, 0.0f, 1.0f, 0.0f, 1.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 攻击性：默认忽略（权重 0..1）
     {4, 2, 0.0f, 0.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {true, true, true}, "", true, 80.0f},       // 生长期：默认忽略
     {5, 2, 0.0f, 0.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 房间：默认忽略
     {6, 2, 0.0f, 80.0f, 0.0f, 0.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},   // 年龄：默认忽略
+    {7, 2, 0.0f, 1.0f, 0.0f, 1.0f, 0, {0, 0, 0}, {false, false, false}, "", true, 80.0f},    // 性向：默认忽略（筛选 0..1，权重 0..1）
 };
 
 static FilterResult g_fr[HOUSE_VIEW_MAX];
@@ -507,6 +553,11 @@ static void add_misc_conds(std::vector<FilterCond>& conds) {
             c.w_lo = m.w_lo; c.w_hi = m.w_hi; c.weight = m.w_lo;
             c.exclude = (m.state == 3);
             conds.push_back(c);
+        } else if (m.kind == 7) {   // 性向（连续值 0..1：直≈0，双≈0.5，同≈1）
+            FilterCond c; c.kind = "range"; c.field = "sexuality"; c.lo = m.lo; c.hi = m.hi;
+            c.w_lo = m.w_lo; c.w_hi = m.w_hi; c.weight = m.w_lo;
+            c.exclude = (m.state == 3);
+            conds.push_back(c);
         }
     }
 }
@@ -650,7 +701,7 @@ static void compute_filter(const HouseViewRow* rows, int count) {
 
 static void tri_combo(const char* id, int* state) {
     ImGui::PushID(id);
-    ImGui::SetNextItemWidth(80);
+    ImGui::SetNextItemWidth(80 * g_uiScale);
     const char* opts[] = {"正常", "隐藏", "忽略", "排除"};
     const char* optsT[] = {T(opts[0]), T(opts[1]), T(opts[2]), T(opts[3])};
     ImGui::Combo("##st", state, optsT, 4);
@@ -674,7 +725,7 @@ static void draw_dashed_line(ImVec2 a, ImVec2 b, ImU32 col, float thickness, flo
 // 折叠箭头：自绘三角形（不依赖字体字形）。折叠=▸，展开=▾。
 static bool collapse_button(bool collapsed) {
     ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##col", ImVec2(14, 14));
+    ImGui::InvisibleButton("##col", ImVec2(14 * g_uiScale, 14 * g_uiScale));
     bool clicked = ImGui::IsItemClicked();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float cx = p.x + 7, cy = p.y + 7;
@@ -742,7 +793,7 @@ static void preset_path(const char* name, char* out, size_t cap) {
 
 static void draw_preset_bar() {
     static char s_name[64] = "";
-    ImGui::SetNextItemWidth(150);
+    ImGui::SetNextItemWidth(150 * g_uiScale);
     ImGui::InputText("##pname", s_name, sizeof(s_name));
     ImGui::SameLine();
     if (ImGui::Button(T("保存预设"))) {
@@ -796,8 +847,8 @@ static void draw_misc_section() {
     if (!ImGui::CollapsingHeader(T("杂项（固定条件）"), ImGuiTreeNodeFlags_DefaultOpen)) return;
     ImGui::Separator();
     ImGui::PushID("misc");
-    const char* names[7] = {"存活", "性欲", "近亲度", "攻击性", "生长期", "房间", "年龄"};
-    for (int k = 0; k < 7; k++) {
+    const char* names[8] = {"存活", "性欲", "近亲度", "攻击性", "生长期", "房间", "年龄", "性向"};
+    for (int k = 0; k < 8; k++) {
         MiscEntry& m = g_misc[k];
         ImGui::PushID(k);
         if (collapse_button(m.collapsed)) m.collapsed = !m.collapsed;
@@ -806,32 +857,34 @@ static void draw_misc_section() {
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(state_color(m.state)), "%s", T(names[k]));
         if (!m.collapsed) {
             if (k == 0) {
-                ImGui::SetNextItemWidth(150);
+                ImGui::SetNextItemWidth(150 * g_uiScale);
                 const char* opts[] = {"不变", "排除死猫", "只选死猫"};
                 const char* optsT[] = {T(opts[0]), T(opts[1]), T(opts[2])};
                 ImGui::Combo("##alive", &m.aliveMode, optsT, 3);
-            } else if ((k >= 1 && k <= 3) || k == 6) {
-                float vmax = (k == 6) ? 400.0f : 1.0f;
+            } else if ((k >= 1 && k <= 3) || k == 6 || k == 7) {
+                float vmax = (k == 6) ? 400.0f : 1.0f;   // 年龄 0..400 天；性向/性欲/近亲/攻击性 0..1
                 ImVec2 fl, fh, wl, wh;
                 ImGui::TextUnformatted(T("筛选")); ImGui::SameLine();
-                ImGui::SetNextItemWidth(190);
-                dual_slider("range", &m.lo, &m.hi, 0.0f, vmax, 190.0f, &fl, &fh);
+                ImGui::SetNextItemWidth(190 * g_uiScale);
+                dual_slider("range", &m.lo, &m.hi, 0.0f, vmax, 190.0f * g_uiScale, &fl, &fh);
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(68); input_float_dbl(T("低##na"), &m.lo, 0, 0, "%.2f");
-                ImGui::SameLine(); ImGui::SetNextItemWidth(68); input_float_dbl(T("高##nb"), &m.hi, 0, 0, "%.2f");
+                ImGui::SetNextItemWidth(68 * g_uiScale); input_float_dbl(T("低##na"), &m.lo, 0, 0, "%.2f");
+                ImGui::SameLine(); ImGui::SetNextItemWidth(68 * g_uiScale); input_float_dbl(T("高##nb"), &m.hi, 0, 0, "%.2f");
                 ImGui::TextUnformatted(T("权重")); ImGui::SameLine();
-                ImGui::SetNextItemWidth(190);
+                ImGui::SetNextItemWidth(190 * g_uiScale);
                 bool wact = false;
-                dual_slider("weight", &m.w_lo, &m.w_hi, -m.wmax, m.wmax, 190.0f, &wl, &wh, &wact);
-                if (!wact) {
+                // 2026-12-08：性欲/近亲/攻击性/性向是 0..1 连续量，权重也用 0..1；年龄（k==6）保留动态上限。
+                const bool w01 = (k >= 1 && k <= 3) || k == 7;
+                dual_slider("weight", &m.w_lo, &m.w_hi, w01 ? 0.0f : -m.wmax, w01 ? 1.0f : m.wmax, 190.0f * g_uiScale, &wl, &wh, &wact);
+                if (!w01 && !wact) {
                     float amax = fmaxf(fabsf(m.w_lo), fabsf(m.w_hi));
                     float want = fmaxf(80.0f, amax * 1.6f);
                     if (want > 20000.0f) want = 20000.0f;
                     if (fabsf(want - m.wmax) > m.wmax * 0.02f) m.wmax = want;
                 }
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(68); input_float_dbl(T("低##nc"), &m.w_lo, 0, 0, "%.2f");
-                ImGui::SameLine(); ImGui::SetNextItemWidth(68); input_float_dbl(T("高##nd"), &m.w_hi, 0, 0, "%.2f");
+                ImGui::SetNextItemWidth(68 * g_uiScale); input_float_dbl(T("低##nc"), &m.w_lo, 0, 0, "%.2f");
+                ImGui::SameLine(); ImGui::SetNextItemWidth(68 * g_uiScale); input_float_dbl(T("高##nd"), &m.w_hi, 0, 0, "%.2f");
                 draw_dashed_line(fl, wl, IM_COL32(120, 180, 255, 200), 2.0f, 6.0f, false);
                 draw_dashed_line(fh, wh, IM_COL32(255, 170, 110, 200), 2.0f, 6.0f, false);
             } else if (k == 4) {
@@ -839,11 +892,11 @@ static void draw_misc_section() {
                     ImGui::PushID(s);
                     ImGui::Checkbox(s == 0 ? T("幼") : s == 1 ? T("成") : T("老"), &m.stage[s]);
                     ImGui::SameLine();
-                    ImGui::SetNextItemWidth(90); ImGui::DragFloat(T("分"), &m.stage_w[s], 0.1f, 0.0f, 80.0f, "%.1f");
+                    ImGui::SetNextItemWidth(90 * g_uiScale); ImGui::DragFloat(T("分"), &m.stage_w[s], 0.1f, 0.0f, 80.0f, "%.1f");
                     ImGui::PopID();
                 }
             } else if (k == 5) {
-                ImGui::SetNextItemWidth(200);
+                ImGui::SetNextItemWidth(200 * g_uiScale);
                 if (ImGui::BeginCombo("##room", m.roomValue.c_str())) {
                     for (auto& r : g_rooms)
                         if (ImGui::Selectable(r.c_str(), r == m.roomValue)) m.roomValue = r;
@@ -1087,7 +1140,7 @@ static void draw_set_picker() {
     int n = 0;
     const CatalogItem* items = catalog_items(&n);
 
-    ImGui::SetNextWindowSize(ImVec2(900, 620), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(900 * g_uiScale, 620 * g_uiScale), ImGuiCond_FirstUseEver);
     // 2026-12-04：标题栏叉在 NoTitleBar 下不显示（12-04 UI 调整时丢了叉）——改为自绘顶栏右端 X（见下）。
     if (!ImGui::Begin(g_pkMode == 1 ? T("变异集合") : T("技能 / 疾病集合"), nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar)) { ImGui::End(); return; }
     // 顶部拖动条（宽度与底部一致）；右端是关闭叉
@@ -1190,8 +1243,8 @@ static void draw_set_picker() {
         std::vector<float> lY0, lY1;
         if (ImGui::BeginTable("pkl", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 0))) {
             ImGui::TableSetupColumn(T("名称"), ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn(T("类型"), ImGuiTableColumnFlags_WidthFixed, 50);
-            ImGui::TableSetupColumn(T("职业"), ImGuiTableColumnFlags_WidthFixed, 80);
+            ImGui::TableSetupColumn(T("类型"), ImGuiTableColumnFlags_WidthFixed, (int)(50 * g_uiScale));
+            ImGui::TableSetupColumn(T("职业"), ImGuiTableColumnFlags_WidthFixed, (int)(80 * g_uiScale));
             ImGui::TableHeadersRow();
             for (int vi = 0; vi < (int)vis.size(); vi++) {
                 const CatalogItem& it = items[vis[vi]];
@@ -1279,8 +1332,8 @@ static void draw_set_picker() {
         std::vector<float> rowY0, rowY1;
         if (ImGui::BeginTable("pkr", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 0))) {
             ImGui::TableSetupColumn(T("名称"), ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn(T("类型"), ImGuiTableColumnFlags_WidthFixed, 50);
-            ImGui::TableSetupColumn(T("职业"), ImGuiTableColumnFlags_WidthFixed, 80);
+            ImGui::TableSetupColumn(T("类型"), ImGuiTableColumnFlags_WidthFixed, (int)(50 * g_uiScale));
+            ImGui::TableSetupColumn(T("职业"), ImGuiTableColumnFlags_WidthFixed, (int)(80 * g_uiScale));
             ImGui::TableHeadersRow();
             for (int vi = 0; vi < (int)vis.size(); vi++) {
                 const CatalogItem& it = items[vis[vi]];
@@ -1398,7 +1451,7 @@ static void draw_set_picker() {
         ImGui::End();
         ImGui::PopStyleVar();
     }
-    ImGui::SetNextItemWidth(180);
+    ImGui::SetNextItemWidth(180 * g_uiScale);
     ImGui::InputText("##name", g_pkName, sizeof(g_pkName));
     ImGui::SameLine();
     if (ImGui::Button(T("应用为筛选条件"))) {
@@ -1471,7 +1524,7 @@ static void draw_set_picker() {
 
 static void draw_conds_panel() {
     sets_init();
-    ImGui::BeginChild("conds", ImVec2(470, -1), ImGuiChildFlags_Border);
+    ImGui::BeginChild("conds", ImVec2(g_leftWidth, -1), ImGuiChildFlags_Border);
     draw_misc_section();
     ImGui::Text(T("条件 (%d)"), (int)g_uiConds.size());
     ImGui::SameLine();
@@ -1504,13 +1557,13 @@ static void draw_conds_panel() {
                 else { vmin = 0.0f; vmax = 2.0f; }
                 ImVec2 fl, fh, wl, wh;
                 ImGui::TextUnformatted(T("筛选")); ImGui::SameLine();
-                ImGui::SetNextItemWidth(200);
+                ImGui::SetNextItemWidth(200 * g_uiScale);
                 dual_slider("filter", &u.lo, &u.hi, vmin, vmax, 200.0f, &fl, &fh);
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(72); input_float_dbl(T("低##a"), &u.lo, 0, 0, "%.2f");
-                ImGui::SameLine(); ImGui::SetNextItemWidth(72); input_float_dbl(T("高##b"), &u.hi, 0, 0, "%.2f");
+                ImGui::SetNextItemWidth(72 * g_uiScale); input_float_dbl(T("低##a"), &u.lo, 0, 0, "%.2f");
+                ImGui::SameLine(); ImGui::SetNextItemWidth(72 * g_uiScale); input_float_dbl(T("高##b"), &u.hi, 0, 0, "%.2f");
                 ImGui::TextUnformatted(T("权重")); ImGui::SameLine();
-                ImGui::SetNextItemWidth(200);
+                ImGui::SetNextItemWidth(200 * g_uiScale);
                 bool wact = false;
                 dual_slider("weight", &u.w_lo, &u.w_hi, -u.wmax, u.wmax, 200.0f, &wl, &wh, &wact);
                 if (!wact) {
@@ -1520,12 +1573,12 @@ static void draw_conds_panel() {
                     if (fabsf(want - u.wmax) > u.wmax * 0.02f) u.wmax = want;
                 }
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(72); input_float_dbl(T("低##c"), &u.w_lo, 0, 0, "%.2f");
-                ImGui::SameLine(); ImGui::SetNextItemWidth(72); input_float_dbl(T("高##d"), &u.w_hi, 0, 0, "%.2f");
+                ImGui::SetNextItemWidth(72 * g_uiScale); input_float_dbl(T("低##c"), &u.w_lo, 0, 0, "%.2f");
+                ImGui::SameLine(); ImGui::SetNextItemWidth(72 * g_uiScale); input_float_dbl(T("高##d"), &u.w_hi, 0, 0, "%.2f");
                 draw_dashed_line(fl, wl, IM_COL32(120, 180, 255, 200), 2.0f, 6.0f, false);   // 窗口层，会被其它控件遮住
                 draw_dashed_line(fh, wh, IM_COL32(255, 170, 110, 200), 2.0f, 6.0f, false);
             } else if (u.enumKind == 1) {
-                ImGui::SetNextItemWidth(200);
+                ImGui::SetNextItemWidth(200 * g_uiScale);
                 if (ImGui::BeginCombo("##room", u.roomValue.c_str())) {
                     for (auto& r : g_rooms)
                         if (ImGui::Selectable(r.c_str(), r == u.roomValue)) u.roomValue = r;
@@ -1552,7 +1605,7 @@ static void draw_conds_panel() {
                 if (u.enumKind == 7 && uset) mems = &uset->members;
                 if (u.picks_w.size() < mems->size()) u.picks_w.resize(mems->size(), 0.0f);
                 // 父级权重：改动时覆盖所有子项
-                ImGui::SetNextItemWidth(g_lang == 0 ? 120.0f : 180.0f);
+                ImGui::SetNextItemWidth((g_lang == 0 ? 120.0f : 180.0f) * g_uiScale);
                 if (ImGui::DragFloat("##pw", &u.parent_w, 0.5f, -9999.0f, 9999.0f, T("父权重 %.1f"))) {
                     for (auto& w : u.picks_w) w = u.parent_w;
                 }
@@ -1576,7 +1629,7 @@ static void draw_conds_panel() {
                     for (int k = 0; k < (int)mems->size(); k++) {
                         if (k >= (int)u.picks_w.size()) u.picks_w.resize(k + 1, 0.0f);
                         ImGui::PushID(k);
-                        ImGui::SetNextItemWidth(150);
+                        ImGui::SetNextItemWidth(150 * g_uiScale);
                         ImGui::DragFloat("##w", &u.picks_w[k], 0.5f, -9999.0f, 9999.0f, "%.1f");
                         ImGui::SameLine();
                         ImGui::TextUnformatted(u.enumKind == 7 ? cname_id((*mems)[k].c_str()) : (*mems)[k].c_str());
@@ -1693,19 +1746,19 @@ static void draw_results_table() {
                                ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit,
                            ImVec2(0, -1))) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 28);
-        ImGui::TableSetupColumn(T("名字"), ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn(T("分数"), ImGuiTableColumnFlags_WidthFixed, 60);
+        ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, (int)(28 * g_uiScale));
+        ImGui::TableSetupColumn(T("名字"), ImGuiTableColumnFlags_WidthFixed, (int)(150 * g_uiScale));
+        ImGui::TableSetupColumn(T("分数"), ImGuiTableColumnFlags_WidthFixed, (int)(60 * g_uiScale));
         if (showStats) ImGui::TableSetupColumn(T("属性"), ImGuiTableColumnFlags_WidthFixed,
                                                ImGui::CalcTextSize("000").x * 1.3f * 7.0f + 12.0f);
-        if (showRoom) ImGui::TableSetupColumn(T("房间"), ImGuiTableColumnFlags_WidthFixed, 110);
-        if (showAge) ImGui::TableSetupColumn(T("年龄"), ImGuiTableColumnFlags_WidthFixed, 34);
-        if (showAgeDays) ImGui::TableSetupColumn(T("年龄天"), ImGuiTableColumnFlags_WidthFixed, 46);
-        if (showLibido) ImGui::TableSetupColumn(T("性欲"), ImGuiTableColumnFlags_WidthFixed, 48);
-        if (showSexuality) ImGui::TableSetupColumn(T("性向"), ImGuiTableColumnFlags_WidthFixed, 52);
-        if (showAggr) ImGui::TableSetupColumn(T("攻击性"), ImGuiTableColumnFlags_WidthFixed, 52);
-        if (showCoi) ImGui::TableSetupColumn(T("近亲"), ImGuiTableColumnFlags_WidthFixed, 46);
-        if (showAlive) ImGui::TableSetupColumn(T("活"), ImGuiTableColumnFlags_WidthFixed, 28);
+        if (showRoom) ImGui::TableSetupColumn(T("房间"), ImGuiTableColumnFlags_WidthFixed, (int)(110 * g_uiScale));
+        if (showAge) ImGui::TableSetupColumn(T("年龄"), ImGuiTableColumnFlags_WidthFixed, (int)(34 * g_uiScale));
+        if (showAgeDays) ImGui::TableSetupColumn(T("年龄天"), ImGuiTableColumnFlags_WidthFixed, (int)(46 * g_uiScale));
+        if (showLibido) ImGui::TableSetupColumn(T("性欲"), ImGuiTableColumnFlags_WidthFixed, (int)(48 * g_uiScale));
+        if (showSexuality) ImGui::TableSetupColumn(T("性向"), ImGuiTableColumnFlags_WidthFixed, (int)(52 * g_uiScale));
+        if (showAggr) ImGui::TableSetupColumn(T("攻击性"), ImGuiTableColumnFlags_WidthFixed, (int)(52 * g_uiScale));
+        if (showCoi) ImGui::TableSetupColumn(T("近亲"), ImGuiTableColumnFlags_WidthFixed, (int)(46 * g_uiScale));
+        if (showAlive) ImGui::TableSetupColumn(T("活"), ImGuiTableColumnFlags_WidthFixed, (int)(28 * g_uiScale));
         // 2026-12-04（带鱼）：表头可点击排序——首选列显示 ▼/▲（降/升），点击切换第一排序键。
         {
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
@@ -1858,9 +1911,9 @@ static void draw_test_panel() {
     // 窗口拖动只允许在顶部标题栏或底部拖动条；内容区不拖窗口。
     ImGui::SetNextWindowPos(ImVec2(30, 50), ImGuiCond_FirstUseEver);
     bool wasExpanding = g_panel.expanding;
-    if (g_panel.collapsed) ImGui::SetNextWindowSize(ImVec2(390, 0), ImGuiCond_Always);
+    if (g_panel.collapsed) ImGui::SetNextWindowSize(ImVec2(390 * g_uiScale, 0), ImGuiCond_Always);
     else if (wasExpanding) {
-        if (g_panel.expandedSize.x < 800 || g_panel.expandedSize.y < 500) g_panel.expandedSize = ImVec2(1150, 670);
+        if (g_panel.expandedSize.x < 800 * g_uiScale || g_panel.expandedSize.y < 500 * g_uiScale) g_panel.expandedSize = ImVec2(1150 * g_uiScale, 670 * g_uiScale);
         ImGui::SetNextWindowSize(g_panel.expandedSize, ImGuiCond_Always);
     }
     else                  ImGui::SetNextWindowSize(g_panel.expandedSize, ImGuiCond_FirstUseEver);
@@ -1922,6 +1975,15 @@ static void draw_test_panel() {
     draw_conds_panel();
     ImGui::PopClipRect();
     ImGui::SameLine();
+    {   // 2026-12-08：左右分界线可拖（左栏宽 g_leftWidth，字体缩放时同步）
+        ImGui::InvisibleButton("##splitter", ImVec2(6 * g_uiScale, ImGui::GetContentRegionAvail().y));
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (ImGui::IsItemActive()) g_leftWidth += ImGui::GetIO().MouseDelta.x;
+        if (g_leftWidth < 260 * g_uiScale) g_leftWidth = 260 * g_uiScale;
+        float maxw = ImGui::GetWindowWidth() - 320 * g_uiScale;
+        if (g_leftWidth > maxw) g_leftWidth = maxw;
+        ImGui::SameLine();
+    }
     ImGui::BeginChild("results_child", ImVec2(0, -40), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
     draw_results_table();
     ImGui::EndChild();
@@ -1993,6 +2055,8 @@ static void draw_test_panel() {
 
 // --- 每帧渲染 -----------------------------------------------------------------
 static void render_frame() {
+    // 2026-12-08：字体缩放请求在帧边界应用（上一帧已 Render 完，NewFrame 之前是安全点）。
+    if (InterlockedExchange(&g_pendingScaleSet, 0)) apply_ui_scale(g_pendingScale);
     ++g_frames;
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplWin32_NewFrame();

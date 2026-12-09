@@ -64,12 +64,16 @@ extern std::vector<std::string> g_passives;
 extern std::vector<std::string> g_muts;
 extern std::vector<std::string> g_actives;
 extern std::vector<std::string> g_disorders;
-extern MiscEntry g_misc[7];
+extern MiscEntry g_misc[8];
 extern PanelState g_panel;
 extern std::vector<SortKey> g_sortKeys;
 
 // 面板设置
 extern float g_panelAlpha;   // 不透明度
+extern float g_uiScale;      // 字体/UI 缩放（2026-12-08）
+extern float g_leftWidth;    // 左栏（条件面板）宽度，可拖分界线（2026-12-08）
+void apply_ui_scale(float s);   // 只在帧边界调用（render_frame 开头）
+void request_ui_scale(float s); // UI 里请求缩放：下一帧开头应用（避免 draw 中重建字体崩溃）
 extern bool g_settingsOpen;  // 设置窗口开关
 extern int  g_lang;          // 0=中文（原文） 1=English
 void i18n_load(int lang);    // 切换语言并重载翻译表

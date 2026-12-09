@@ -4,6 +4,7 @@
 
 #include "overlay_state.h"
 #include "imgui.h"
+#include <cmath>
 #include <string>
 
 // 2026-12-04：设置窗口（带鱼：主界面加设置按钮，把不透明度等设置收进来）。
@@ -21,6 +22,15 @@ void draw_settings_window() {
         if (s_lang != g_lang) s_lang = g_lang;
         const char* langs[] = {"中文", "English"};
         if (ImGui::Combo("##lang", &s_lang, langs, 2)) i18n_load(s_lang);
+        ImGui::Separator();
+        // 2026-12-08：字体大小（带鱼要求）——按档位重建字体，样式与面板尺寸同步缩放。
+        ImGui::TextDisabled("字体大小 / Font size");
+        static const char* fontLabels[] = {"小 90%", "标准 100%", "大 125%", "特大 150%"};
+        static const float fontVals[] = {0.9f, 1.0f, 1.25f, 1.5f};
+        int curFont = 1;
+        for (int i = 0; i < 4; i++) if (fabsf(g_uiScale - fontVals[i]) < 0.01f) { curFont = i; break; }
+        ImGui::SetNextItemWidth(160 * g_uiScale);
+        if (ImGui::Combo("##fontsize", &curFont, fontLabels, 4)) request_ui_scale(fontVals[curFont]);
         ImGui::Separator();
         ImGui::TextDisabled(T("光标"));
         bool cursorInPanel = (g_cursorMode == 1);

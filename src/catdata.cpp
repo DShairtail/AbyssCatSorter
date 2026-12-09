@@ -83,6 +83,13 @@ void read_cat(const void* cat, CatInfo& out) {
     rd(cat, off_cat::Cat_Sexuality, out.sexuality);
     rd(cat, off_cat::Cat_Aggression, out.aggression);
     rd(cat, off_cat::Cat_Coi, out.coi);
+    // 2026-12-06：NaN/Inf 过滤——面板 Text("%.2f") 遇到非有限浮点会让静态 CRT 的
+    // 浮点格式化走 locale 分支并崩（0xc0000005，mewobs.dll movdqa）。先在这里清掉。
+    auto sane = [](double v) { return (v == v && v > -1e6 && v < 1e6) ? v : 0.0; };
+    out.libido = sane(out.libido);
+    out.sexuality = sane(out.sexuality);
+    out.aggression = sane(out.aggression);
+    out.coi = sane(out.coi);
     rd(cat, off_cat::Cat_AgeStage, out.age_stage);
     rd(cat, off_cat::Cat_Birthday, out.birthday_day);
     for (int i = 0; i < 5; ++i)

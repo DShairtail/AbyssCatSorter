@@ -3,8 +3,8 @@
 # 做四件事：
 #   1. 检查游戏是否在运行（在运行 → 提示关闭）
 #   2. 找 Mewgenics 游戏目录（Steam 注册表 / 全盘常见路径 / libraryfolders.vdf）
-#   3. 把发布包里的 AbyssCatSorter\ 内容复制到 游戏目录\mewobs_mod\AbyssCatSorter-0.1\
-#   4. 运行 house_abilities 生成 mewobs_mod\AbyssCatSorter-0.1\run\house_abilities.json（自动找存档）
+#   3. 把发布包里的 AbyssCatSorter\ 内容复制到 游戏目录\mewobs_mod\AbyssCatSorter\
+#   4. 运行 house_abilities 生成 mewobs_mod\AbyssCatSorter\run\house_abilities.json（自动找存档）
 #
 # 双击运行即可（打包后无 Python 依赖）。调试参数：--dest <目录> / --dry-run。
 
@@ -172,9 +172,9 @@ def main():
 
     print("游戏目录:", game)
 
-    # 发布包根（AbyssCatSorter\，exe 在 AbyssCatSorter\AbyssCatSorter-install\ 里）→ 游戏目录\mewobs_mod\AbyssCatSorter-0.1\
+    # 发布包根（AbyssCatSorter\，exe 在 AbyssCatSorter\AbyssCatSorter-install\ 里）→ 游戏目录\mewobs_mod\AbyssCatSorter\
     src = ROOT
-    dst = os.path.join(game, "mewobs_mod", "AbyssCatSorter-0.1")
+    dst = os.path.join(game, "mewobs_mod", "AbyssCatSorter")
     if a.dry_run:
         print("dry-run: 将复制", src, "->", dst)
         print("dry-run: 将生成", os.path.join(dst, "run", "house_abilities.json"))
@@ -188,7 +188,7 @@ def main():
             print("已复制。")
         except PermissionError:
             print("复制失败：游戏可能还开着（文件被占用）。")
-            print("请关闭游戏后重新双击；如果还是失败，手动把 AbyssCatSorter 文件夹内容复制到 游戏目录\\mewobs_mod\\AbyssCatSorter-0.1\\。")
+            print("请关闭游戏后重新双击；如果还是失败，手动把 AbyssCatSorter 文件夹内容复制到 游戏目录\\mewobs_mod\\AbyssCatSorter\\。")
     else:
         print("警告：找不到 AbyssCatSorter 内容（请把本程序放在 AbyssCatSorter 文件夹内）")
 
@@ -208,7 +208,7 @@ def main():
 
     print()
     print("安装完成：", dst)
-    print("以后每次启动游戏：双击 mewobs_mod\\AbyssCatSorter-0.1\\launch.bat → 选 1。")
+    print("以后每次启动游戏：双击 mewobs_mod\\AbyssCatSorter\\launch.bat → 选 1。")
     _pause()
     return 0
 

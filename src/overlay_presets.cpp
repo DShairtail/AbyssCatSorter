@@ -68,7 +68,7 @@ void save_presets_to(const char* path) {
         appf(buf, sizeof(buf), off, "]}");
     }
     appf(buf, sizeof(buf), off, "],\"misc\":[");
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         MiscEntry& m = g_misc[i];
         json_escape(m.roomValue, tmp, sizeof(tmp));
         appf(buf, sizeof(buf), off,
@@ -124,7 +124,7 @@ void load_presets_from(const char* path, bool append) {
     }
     const JVal* misc = root.get("misc");
     if (misc && misc->t == JVal::ARR) {
-        for (int i = 0; i < misc->count() && i < 7; i++) {
+        for (int i = 0; i < misc->count() && i < 8; i++) {
             const JVal& c = misc->at(i);
             MiscEntry& m = g_misc[i];
             m.state = (int)c.num("st", m.state);

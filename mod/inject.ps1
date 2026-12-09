@@ -1,4 +1,4 @@
-# inject.ps1 — 把 mewobs.dll 注入已启动的 Mewgenics 进程（不经过 chainloader/Mewtator）。
+﻿# inject.ps1 — 把 mewobs.dll 注入已启动的 Mewgenics 进程（不经过 chainloader/Mewtator）。
 # 2026-12-03 建。前提：游戏已启动（Mewgenics.exe 在跑）、mods\mewobs.dll 已移走。
 # 原理：OpenProcess -> VirtualAllocEx 写 DLL 路径 -> CreateRemoteThread(LoadLibraryA)。
 # 用法：pwsh -File tools\mewgenics-obs\tools\inject.ps1 [-Dll <path>] [-WaitSec 60]

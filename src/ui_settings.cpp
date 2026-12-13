@@ -7,6 +7,9 @@
 #include <cmath>
 #include <string>
 
+// 2026-12-13：数据刷新（probe.cpp 实现）——从最新存档重导 house_abilities.json。
+extern void refresh_abilities_from_save();
+
 // 2026-12-04：设置窗口（带鱼：主界面加设置按钮，把不透明度等设置收进来）。
 void draw_settings_window() {
     if (!g_settingsOpen) return;
@@ -36,6 +39,10 @@ void draw_settings_window() {
         bool cursorInPanel = (g_cursorMode == 1);
         if (ImGui::Checkbox(T("面板内显示软件光标"), &cursorInPanel)) g_cursorMode = cursorInPanel ? 1 : 0;
         ImGui::TextDisabled(T("面板外始终显示游戏光标（游戏自绘，不受此开关影响）。"));
+        ImGui::Separator();
+        ImGui::TextDisabled(T("数据"));
+        if (ImGui::Button(T("刷新数据（从存档重读猫数据）"))) refresh_abilities_from_save();
+        ImGui::TextDisabled(T("换档或猫学了新技能后点一次；只读存档，不写存档。"));
         ImGui::Separator();
         if (ImGui::Button(T("恢复默认"))) {
             g_panelAlpha = 1.0f;

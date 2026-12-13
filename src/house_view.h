@@ -41,7 +41,7 @@ void house_view_refresh();
 void house_select_request(int key);
 
 // 请求批量移动（UI 线程记录；游戏线程下一帧执行 move_cats）。
-// roomPtr 非空时直接把猫移到该房间（House+0x88 悬停房间），refKey 忽略。
+// roomPtr 非空时直接把猫移到该房间（悬停房间指针，来自 hHU 的 House+0x88），refKey 忽略。
 void house_move_request(const char* keysCsv, int refKey, void* roomPtr = nullptr);
 
 // 当前鼠标悬停的 FurnitureGrid*（House+0x88）；nullptr = 没悬停任何房间。

@@ -1858,6 +1858,7 @@ static void* __fastcall hook_getchoice_outer(void* brain, void* ta) {
     return nullptr;
 }
 // 2026-12-12：轮次收尾（0x37F6B0）——置 reload flag，命令泵里调 0x8B7450 重新加载（不是重发 fuzz_test）。
+// 2026-12-13：这里也是**一小局的边界**——写 `fuzzround`（round + 关卡），cutter --mode fuzz 按它切场。
 static void __fastcall hook_round_end(void* self, void* a2) {
     if (g_lastFuzz[0]) {
         int round = -1;
@@ -2996,6 +2997,11 @@ static void* safe_mewcat(uintptr_t base, void* app, void* ctx, const char* nm) {
     __try { return call_factory_37ae70(base, app, ctx, nm); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
+// 2026-12-13：CatData 字段写入（定义在 mark_cats 之后；命令在 battle_ai_cmd 里分发）
+static void cat_set_field(const char* keyStr, const char* field, const char* value);
+static bool catdata_lookup(unsigned long long key, void** outCat);
+static void copy_equip_slot(unsigned long long srcKey, int srcKind, unsigned long long dstKey, int dstKind);
+
 static bool battle_ai_cmd(const char* name, char lines[][2048], int ln) {
     if (!strcmp(name, "__console_ptr__")) { console_probe(); return true; }
     if (!strcmp(name, "__skipintro__")) {   // 2026-12-12：跳过场（dll 内按键；状态机在 OTHER 时发一次）
@@ -3032,6 +3038,26 @@ static bool battle_ai_cmd(const char* name, char lines[][2048], int ln) {
         logf("cat_state: done n=%d", n);
         return true;
     }
+    if (!strcmp(name, "__cat_set__")) {   // 2026-12-13：写 CatData 字段（友方配置实验）
+        cat_set_field(lines[1], lines[2], lines[3]);
+        return true;
+    }
+    if (!strcmp(name, "__cat_addr__")) {   // 2026-12-13：按 key 查 CatData 地址（catMap O(1)，给外部脚本省全内存扫）
+        unsigned long long key = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%llu", &key);
+        void* cat = nullptr;
+        bool ok = catdata_lookup(key, &cat);
+        logf("cat_addr: key=%llu ok=%d addr=%p", key, ok ? 1 : 0, cat);
+        return true;
+    }
+    if (!strcmp(name, "__cat_copy_equip__")) {   // 2026-12-13：装备整槽复制（绕开 Equip2）
+        unsigned long long sk = 0, dk = 0;
+        int skind = 0, dkind = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%llu %d %llu %d", &sk, &skind, &dk, &dkind);
+        if (sk && dk) copy_equip_slot(sk, skind, dk, dkind);
+        else logf("copy_equip: usage line2 = '<srcKey> <srcKind> <dstKey> <dstKind>'");
+        return true;
+    }
     if (!strcmp(name, "__cat_reset_inj__")) {   // 2026-12-13：开关「每轮装场前清伤残」
         int v = 0;
         if (lines[1][0]) sscanf_s(lines[1], "%d", &v);
@@ -3050,7 +3076,16 @@ static bool battle_ai_cmd(const char* name, char lines[][2048], int ln) {
     if (!strcmp(name, "__holder_diag__")) { holder_diag("manual"); return true; }
     if (!strcmp(name, "__exec__")) {
         const char* l = lines[1][0] ? lines[1] : "";
-        if (strstr(l, "fuzz_test")) rotate_log_now();   // 2026-12-13：每次 fuzz_test 前归档旧日志
+        if (strstr(l, "fuzz_test")) {
+            rotate_log_now();   // 2026-12-13：每次 fuzz_test 前归档旧日志
+            // 2026-12-13：fuzz 场起点标记（切场用；见 notes/data/testbed.md）。
+            // fuzz_test 本身不会自己停——单场时长由外部控制（testbed_runner.py --maxtime，默认 300s=5 分钟，可调）；
+            // 游戏每轮结束会自己重装下一轮，所以「一场」= 外部发命令到外部收场之间。
+            // 命令由测试台发（fuzz_test levels/...），不含双引号；原样写进 JSON。
+            char fb[400];
+            _snprintf_s(fb, sizeof(fb), _TRUNCATE, "\"cmd\":\"%s\"", l);
+            dump_json("fuzzbegin", fb);
+        }
         // 2026-12-12：soft_reset 后每 100ms 打一条 scene 时间线——定位「过场动画到底从哪一刻开始」。
         if (strstr(l, "soft_reset")) { g_softWatchUntil = GetTickCount() + 25000; logf("softwatch: start (cmd=%s)", l); }
         exec_console_line(l);
@@ -4307,19 +4342,14 @@ static void __fastcall hook_equip2(void* inv, void* item, int container, int a4)
 //   +0x28 第二个 std::string（空，cap@+0x40=15）
 //   +0x48 u32(-1)、+0x4C u32(0)、+0x50 u32(0x3F7=物品类型 id)、+0x54 u32(0)、+0x58 u8(0xFF)
 // 0xCA2E0(cat, item*, container=0, a4=0) 是 UI 装备走的包装层（内部会处理背包归属）。
-typedef void(__fastcall* equip2_fn_t)(void* cat, void* item, int container, int a4);
+// 2026-12-13：按 1.2 实测签名修正——(cat, itemBuf*, defObj*, flag)，之前把 item 当第 2 参、defObj 传 0 会卡死。
+typedef void(__fastcall* equip2_fn_t)(void* cat, void* itemBuf, void* defObj, int flag);
 
-static void equip_item_by_id(const char* itemId, int kind) {
-    if (g_catCacheN <= 0) { logf("equip_item: no cat cache"); return; }
-    uintptr_t cat = 0;
-    static unsigned char cbuf[0xD10];
-    for (int i = 0; i < g_catCacheN; ++i) {
-        if (!mc::read_bytes((const void*)g_catCache[i], cbuf, sizeof(cbuf))) continue;
-        mc::CatInfo ci;
-        mc::read_cat(cbuf, ci);
-        if (strcmp(ci.name, "鸣人") == 0) { cat = g_catCache[i]; break; }
-    }
-    if (!cat) { logf("equip_item: cat not found"); return; }
+// 2026-12-13：改成按 key 找目标猫（走 catMap，不再依赖家园缓存/硬编码名字）。
+static void equip_item_by_id(unsigned long long key, const char* itemId, int kind) {
+    void* catp = nullptr;
+    if (!catdata_lookup(key, &catp)) { logf("equip_item: key=%llu not found", key); return; }
+    uintptr_t cat = (uintptr_t)catp;
     size_t len = strlen(itemId);
     if (!len || len > 15) { logf("equip_item: bad id len"); return; }
 
@@ -4357,6 +4387,7 @@ static void equip_item_by_id(const char* itemId, int kind) {
                 // 排除命中「猫自己身上的装备槽」——那是 CatData 内部的结构（cat+0x9B0 起 5×0x60），
                 // 传给 0xCA2E0 会被当成「已经装着的物品」，结果就是物品凭空消失。
                 bool insideCat = false;
+                if ((uintptr_t)q >= cat && (uintptr_t)q < cat + 0xD00) insideCat = true;
                 for (int k = 0; k < g_catCacheN; ++k) {
                     uintptr_t ca = g_catCache[k];
                     if ((uintptr_t)q >= ca && (uintptr_t)q < ca + 0xD00) { insideCat = true; break; }
@@ -4371,9 +4402,18 @@ static void equip_item_by_id(const char* itemId, int kind) {
     if (!found) { logf("equip_item: instance for %s not found", itemId); return; }
     uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
     equip2_fn_t fn = (equip2_fn_t)(base + RVA_EQUIP2);
-    logf("equip_item: calling fn=%p cat=%p item=%p id=%s kind=%d", (void*)fn, (void*)cat,
+    static unsigned char ibuf[0x200];
+    memset(ibuf, 0, sizeof(ibuf));
+    // 2026-12-13：改用 Equip2Wrap 0xCF1D0（1.3 manifest OK）——内部深拷贝到槽 + 删源，
+    // 避免 0xCEDD0 直调的「槽+背包重复引用」。1.2 实测签名 (cat, item, destKind=0, flag=0)。
+    logf("equip_item: calling 0xCF1D0 cat=%p item=%p id=%s kind=%d", (void*)cat,
          (void*)found, itemId, kind);
-    fn((void*)cat, (void*)found, 0, 0);
+    __try {
+        ((void(__fastcall*)(void*, void*, int, int))(base + 0xCF1D0))((void*)cat, (void*)found, 0, 0);
+        logf("equip_item: 0xCF1D0 returned");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logf("equip_item: 0xCF1D0 fault");
+    }
     logf("equip_item: call returned");
     static unsigned char b2[0xD10];
     if (mc::read_bytes((const void*)cat, b2, sizeof(b2))) {
@@ -4382,6 +4422,28 @@ static void equip_item_by_id(const char* itemId, int kind) {
         logf("equip_item: slot now equip=[%s,%s,%s,%s,%s]", ci2.equip[0], ci2.equip[1],
              ci2.equip[2], ci2.equip[3], ci2.equip[4]);
     }
+}
+
+// 2026-12-13：整槽复制（0x60 字节）——绕开 Equip2（直调会卡死）。
+// 风险：槽里的 item 定义/图标指针会被两只猫共享，引用计数不对；测试期用，长跑别依赖。
+static void copy_equip_slot(unsigned long long srcKey, int srcKind, unsigned long long dstKey, int dstKind) {
+    void* src = nullptr;
+    void* dst = nullptr;
+    if (!catdata_lookup(srcKey, &src)) { logf("copy_equip: src key=%llu not found", srcKey); return; }
+    if (!catdata_lookup(dstKey, &dst)) { logf("copy_equip: dst key=%llu not found", dstKey); return; }
+    if (srcKind < 0 || srcKind > 4 || dstKind < 0 || dstKind > 4) {
+        logf("copy_equip: bad kind %d/%d", srcKind, dstKind);
+        return;
+    }
+    unsigned char buf[0x60];
+    __try {
+        memcpy(buf, (char*)src + 0x9B0 + (uintptr_t)srcKind * 0x60, 0x60);
+        memcpy((char*)dst + 0x9B0 + (uintptr_t)dstKind * 0x60, buf, 0x60);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logf("copy_equip: fault");
+        return;
+    }
+    logf("copy_equip: %llu[%d] -> %llu[%d] ok", srcKey, srcKind, dstKey, dstKind);
 }
 
 // 卸下：0xCA3B0(cat, kind, 0, NULL) 会清空槽位，但不会把物品放回背包。
@@ -4696,12 +4758,26 @@ static void switch_cat(int delta) {
 
 static bool hc_valid(void* hc, int key);
 static void* find_housecat(int key, bool rebuild);
+static void* find_room_by_name(const char* name);
 // 2026-12-03 21:4x：P3 批量移动（写 HouseCat+0xE8）+ 撤销快照 + 批量标记（写 CatData+0x38）。
 static struct { unsigned long long key; void* hc; void* oldRoom; } g_moveUndo[256];
 static int g_moveUndoN = 0;
-static void move_cats(const char* keysCsv, int refKey, void* roomOverride = nullptr) {
+static void move_cats(const char* keysCsv, int refKey, void* roomOverride = nullptr, const char* roomName = nullptr) {
     void* refHc = nullptr;
     void* room = roomOverride;
+    if (!room && roomName && roomName[0]) room = find_room_by_name(roomName);
+    if (roomOverride || (roomName && roomName[0])) {
+        // 2026-12-13：按名字找房间；找不到就拒绝（不再缓存/直调游戏指针）。
+        if (!room) { logf("move_cats: room '%s' not found", roomName ? roomName : ""); return; }
+        // 2026-12-13：面板点房间拿到的指针可能已失效（跨帧缓存/场景切换）——写进 HouseCat
+        // 会让游戏渲染/房间逻辑崩（社区反馈「批量移动闪退」）。vtable 校验不过就拒绝。
+        unsigned long long base = (unsigned long long)hc_game_base();
+        bool ok = false;
+        __try { ok = base && *(unsigned long long*)room == base + 0xF30988; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        if (!ok) { logf("move_cats: invalid room ptr %p, abort", room); return; }
+        logf("move_cats: begin keys=%s room=%p", keysCsv, room);
+    }
     if (!room) {
         refHc = find_housecat(refKey, false);   // 先吃 keeper 预建的表；没有再全速重建
         if (!refHc) refHc = find_housecat(refKey, true);
@@ -4766,6 +4842,139 @@ static void mark_cats(const char* keysCsv, const char* mark) {
         tok = strtok_s(nullptr, ",", &ctx);
     }
     logf("mark_cats: '%s' n=%d", mark, n);
+}
+
+// 2026-12-13：CatData 字段写入（友方配置实验）。用法：__cat_set__ <key> <field> <value>
+//   field: stat.str|dex|con|int|spd|cha|lck / growth.<s> / inj.<s> / injclear /
+//          level / class(std::string ≤15) / passive1|passive2(std::string ≤15) / name(wstring ≤7) /
+//          mut.<entry 0-13>（部件条目 +0x18 写变异 id）/ texture（条目 0 +0x00）/
+//          move（默认移动技能名）/ skill1-4（主动技能槽 +0x810+0x20*n）/ equip.<kind 0-4>（装备名）
+// 只走「按 key 找 CatData」（0xDC110，与 mark_cats 同路径）；装备/技能不在这里直写（走 equip/bind）。
+// 写字段直接落 CatData，游戏进战斗装场时按注册表 key 取同一对象——这是「地图界面改内存」的前提。
+static bool catdata_lookup(unsigned long long key, void** outCat) {
+    *outCat = nullptr;
+    unsigned long long base = (unsigned long long)hc_game_base();
+    if (!base) return false;
+    void* game1 = *(void**)(base + SLOT_GAME_PTR);
+    void* catMap = game1 ? *(void**)((char*)game1 + 0x598) : nullptr;
+    if (!catMap) catMap = g_catMapFromGame;   // game1 全局失效时用游戏调用缓存
+    if (!catMap) return false;
+    __try { *outCat = ((void* (*)(void*, unsigned long long))(base + 0xDC110))(catMap, key); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { *outCat = nullptr; }
+    return *outCat != nullptr;
+}
+
+static int cat_stat_index(const char* s) {
+    static const char* names[7] = {"str", "dex", "con", "int", "spd", "cha", "lck"};
+    for (int i = 0; i < 7; ++i) if (!strcmp(s, names[i])) return i;
+    return -1;
+}
+
+static void write_sso_string(void* cat, uintptr_t off, const char* s) {
+    size_t len = strlen(s);
+    if (len > 15) len = 15;
+    memcpy((char*)cat + off, s, len);
+    *((char*)cat + off + len) = 0;
+    *(unsigned long long*)((char*)cat + off + 0x10) = len;
+    *(unsigned long long*)((char*)cat + off + 0x18) = 0xF;
+}
+
+static void write_sso_wstring(void* cat, uintptr_t off, const char* utf8) {
+    wchar_t w[16] = {0};
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, 7);   // 最多 7 个 wchar，SSO 安全
+    if (n <= 0) return;
+    if (n > 7) n = 7;
+    w[n] = 0;
+    memcpy((char*)cat + off, w, (size_t)(n + 1) * sizeof(wchar_t));
+    *(unsigned long long*)((char*)cat + off + 0x10) = (unsigned long long)n;
+    *(unsigned long long*)((char*)cat + off + 0x18) = 7;
+}
+
+// 2026-12-13：写 std::string，长串（>15）走堆分配（malloc cap+1；游戏析构时同 CRT free）。
+static void write_string_any(void* cat, uintptr_t off, const char* s) {
+    char* p = (char*)cat + off;
+    size_t len = strlen(s);
+    if (len <= 15) {
+        memcpy(p, s, len + 1);
+        *(unsigned long long*)(p + 0x10) = len;
+        *(unsigned long long*)(p + 0x18) = 0xF;
+        return;
+    }
+    size_t cap = len;
+    char* buf = (char*)malloc(cap + 1);
+    if (!buf) return;
+    memcpy(buf, s, len + 1);
+    *(char**)p = buf;
+    *(unsigned long long*)(p + 0x10) = len;
+    *(unsigned long long*)(p + 0x18) = cap;
+}
+
+static void cat_set_field(const char* keyStr, const char* field, const char* value) {
+    unsigned long long key = 0;
+    void* cat = nullptr;
+    if (keyStr && keyStr[0] == '0' && (keyStr[1] == 'x' || keyStr[1] == 'X')) {
+        // "0x<hex>" = 直接给 CatData 地址（家园用 cats.json 的 obj 字段；不依赖冒险队伍注册表）
+        unsigned long long addr = 0;
+        sscanf_s(keyStr, "%llx", &addr);
+        cat = (void*)addr;
+        if (!cat) { logf("cat_set: bad addr '%s'", keyStr); return; }
+    } else {
+        if (keyStr && keyStr[0]) sscanf_s(keyStr, "%llu", &key);
+        if (!catdata_lookup(key, &cat)) { logf("cat_set: key=%llu not found", key); return; }
+    }
+    int idx = -1;
+    __try {
+        if (!strcmp(field, "name")) {
+            write_sso_wstring(cat, 0x18, value);
+        } else if (!strncmp(field, "stat.", 5)) {
+            idx = cat_stat_index(field + 5);
+            if (idx >= 0) *(int*)((char*)cat + 0x6F0 + idx * 4) = atoi(value);
+        } else if (!strncmp(field, "growth.", 7)) {
+            idx = cat_stat_index(field + 7);
+            if (idx >= 0) *(int*)((char*)cat + 0x70C + idx * 4) = atoi(value);
+        } else if (!strncmp(field, "inj.", 4)) {
+            idx = cat_stat_index(field + 4);
+            if (idx >= 0) *(int*)((char*)cat + 0x728 + idx * 4) = atoi(value);
+        } else if (!strcmp(field, "injclear")) {
+            memset((char*)cat + 0x728, 0, 7 * sizeof(int));
+        } else if (!strcmp(field, "level")) {
+            *(unsigned int*)((char*)cat + 0xC30) = (unsigned int)atoi(value);
+        } else if (!strcmp(field, "class")) {
+            write_sso_string(cat, 0xC10, value);
+        } else if (!strcmp(field, "passive1")) {
+            write_sso_string(cat, 0x910, value);
+        } else if (!strcmp(field, "passive2")) {
+            write_sso_string(cat, 0x938, value);
+        } else if (!strncmp(field, "mut.", 4)) {
+            int e = atoi(field + 4);
+            if (e < 0 || e >= 14) { logf("cat_set: bad mut entry '%s'", field); return; }
+            *(int*)((char*)cat + 0x78 + (uintptr_t)e * 0x54 + 0x18) = atoi(value);
+        } else if (!strcmp(field, "texture")) {
+            *(int*)((char*)cat + 0x78) = atoi(value);
+        } else if (!strcmp(field, "attack")) {
+            write_string_any(cat, 0x7F0, value);   // 基础攻击（职业 attack_pool）
+        } else if (!strcmp(field, "move")) {
+            if (strlen(value) > 15) { logf("cat_set: move name >15 '%s'", value); return; }
+            write_sso_string(cat, 0x7D0, value);
+        } else if (!strncmp(field, "skill", 5)) {
+            int n = atoi(field + 5);
+            if (n < 1 || n > 4) { logf("cat_set: bad skill slot '%s'", field); return; }
+            if (strlen(value) > 15) { logf("cat_set: skill name >15 '%s'", value); return; }
+            write_sso_string(cat, 0x7F0 + (uintptr_t)n * 0x20, value);
+        } else if (!strncmp(field, "equip.", 6)) {
+            int kind = atoi(field + 6);
+            if (kind < 0 || kind > 4) { logf("cat_set: bad equip kind '%s'", field); return; }
+            if (strlen(value) > 15) { logf("cat_set: equip name >15 '%s'", value); return; }
+            write_sso_string(cat, 0x9B0 + (uintptr_t)kind * 0x60 + 0x08, value);
+        } else {
+            logf("cat_set: unknown field '%s'", field);
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logf("cat_set: write fault key=%llu field=%s", key, field);
+        return;
+    }
+    logf("cat_set: key=%llu %s='%s' ok", key, field, value);
 }
 
 static void unequip_current(int kind) {
@@ -5868,7 +6077,7 @@ static void enum_rooms_ecs() {
         for (int i = 0; i < cnt && n < 32; i++) {
             void* comp = data[i];
             if (!comp) continue;
-            if (*(unsigned long long*)comp != base + 0xF2AB80) continue;   // FurnitureGrid
+            if (*(unsigned long long*)comp != base + 0xF30988) continue;   // FurnitureGrid
             if (*(unsigned char*)((char*)comp + 0x61) == 0) continue;      // 非真房间
             g_roomAddrs[n++] = comp;
         }
@@ -6021,6 +6230,33 @@ static void load_abilities() {
 static AbilEntry* find_abil(int key) {
     for (int i = 0; i < g_abilCount; i++) if (g_abil[i].key == key) return &g_abil[i];
     return nullptr;
+}
+
+// 2026-12-13：设置里「刷新数据」——用发布包自带 python 重跑 house_abilities.py（从最新存档重导），
+// 文件 mtime 变化后 load_abilities 会在下一次 house_view 重建时自动重载。只读存档，不写存档。
+void refresh_abilities_from_save() {
+    char py[MAX_PATH] = {0}, script[MAX_PATH] = {0}, outPath[MAX_PATH] = {0}, cmd[2048] = {0};
+    char devRoot[MAX_PATH] = {0};
+    _snprintf_s(devRoot, sizeof(devRoot), _TRUNCATE, "%s\\AbyssCatSorter", g_modDir);
+    const char* roots[2] = {g_modDir, devRoot};   // 安装版 dll 在 mewobs_mod\AbyssCatSorter；开发版在 mewobs_mod
+    for (int i = 0; i < 2; i++) {
+        _snprintf_s(py, sizeof(py), _TRUNCATE, "%s\\tools\\python\\python.exe", roots[i]);
+        _snprintf_s(script, sizeof(script), _TRUNCATE, "%s\\tools\\house_abilities.py", roots[i]);
+        if (GetFileAttributesA(py) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesA(script) != INVALID_FILE_ATTRIBUTES) break;
+        py[0] = 0;
+    }
+    if (!py[0]) { logf("refresh: python/script not found under %s", g_modDir); return; }
+    _snprintf_s(outPath, sizeof(outPath), _TRUNCATE, "%s\\run\\house_abilities.json", g_modDir);
+    _snprintf_s(cmd, sizeof(cmd), _TRUNCATE, "\"%s\" \"%s\" --out \"%s\"", py, script, outPath);
+    STARTUPINFOA si = {0}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        logf("refresh: launched house_abilities.py -> %s", outPath);
+    } else {
+        logf("refresh: CreateProcess failed err=%lu", GetLastError());
+    }
 }
 
 // 2026-12-04：变异 id → catalog id（"body:300"）。entry 顺序见 mewgenics-mutation.md。
@@ -6255,7 +6491,10 @@ static void rebuild_house_view() {
             HouseViewRow& r = dst[n];
             memset(&r, 0, sizeof(r));
             r.key = key;
-            r.alive = is_dead_key(key) ? 0 : 1;
+            // 2026-12-13：实时判定——本表只遍历 HouseCat（房子里的猫），表内即活；
+            // 不再依赖 install 时导出的 house_dead_keys.txt（换档/玩过就会过期，曾误判 15 只）。
+            (void)is_dead_key;
+            r.alive = 1;
             r.age_days = -1;   // -1 = 未知；有 CatData 生日时填（游戏抽屉显示 = day - birthday）
             r.age_stage = -1;  // -1 = 未知
             void* cat = nullptr;
@@ -6500,6 +6739,9 @@ static void select_cat(int key) {    logf("select: begin key=%d", key);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         logf("select: open fault key=%d", key);
     }
+    // 2026-12-13：抽屉猫高亮——hCI(0xE68F0) 在 12-08 因家园崩溃被撤后 current_drawer_key 恒 0，
+    // 面板「当前抽屉猫」蓝色高亮丢失；改由 select 路径自己记（这是当前打开抽屉的那只）。
+    g_lastCatKey = key;
     __try {
         void* sel = *(void**)((char*)drawer + 0x78);
         logf("select: verify [0x78]=%p (want %p)", sel, hc);
@@ -6518,23 +6760,72 @@ void house_move_request(const char* keysCsv, int refKey, void* roomPtr) {
     strcpy_s(g_pendingMoveCsv, keysCsv);
     g_pendingMoveRef = refKey;
     g_pendingMoveRoom = (unsigned long long)roomPtr;
+    logf("move_req: keys=%s ref=%d room=%p", keysCsv, refKey, roomPtr);
 }
 
-// House::update（0x1EE5A0）hook：读 this+0x88（游戏自己写的悬停房间）。
+// House::update（0x1EE770）hook：读 this+0x88（游戏自己写的悬停房间）。
+// 2026-12-13 精确方案：+0x88 的写入受「鼠标在动」输入门（0x1EED49）控制，游戏后台时不写；
+// 另在命中循环 0x1EECBF 装一个裸 stub 直接拿「本帧命中的 CatPlacementArea*」。
+static volatile void* g_hoverHit = nullptr;
+static unsigned char  g_hitStub[32];
+static void* g_hitTramp = nullptr;
+static bool g_hitStubReady = false;
+static void build_hit_stub() {
+    if (g_hitStubReady) return;
+    unsigned char* p = g_hitStub;
+    p[0] = 0x4C; p[1] = 0x89; p[2] = 0x3D;                    // mov [rip+disp32], r15
+    int32_t d1 = (int32_t)((intptr_t)&g_hoverHit - (intptr_t)(p + 7));
+    memcpy(p + 3, &d1, 4);
+    p[7] = 0x4D; p[8] = 0x8B; p[9] = 0x3E;                    // mov r15,[r14]
+    p[10] = 0x49; p[11] = 0x83; p[12] = 0xC6; p[13] = 0x08;   // add r14,8
+    p[14] = 0xE9;                                             // jmp rel32 -> 0x1EECC6（原指令 7 字节之后）
+    uintptr_t tgt = hc_game_base() + 0x1EECC6;
+    int32_t d2 = (int32_t)(tgt - ((uintptr_t)(p + 19)));
+    memcpy(p + 15, &d2, 4);
+    g_hitStubReady = true;
+}
 static void* g_hupOrig = nullptr;
 static void* g_hoverRoom88 = nullptr;
+static DWORD g_hoverRoom88Tick = 0;
 static void __fastcall hook_house_update(void* self) {
     g_tickHouse = GetTickCount();
     ((void(__fastcall*)(void*))g_hupOrig)(self);
     __try {
         void* room = *(void**)((char*)self + 0x88);
-        if (room) g_hoverRoom88 = room;
+        if (room) { g_hoverRoom88 = room; g_hoverRoom88Tick = GetTickCount(); }
         static DWORD lastLog = 0;
         if (GetTickCount() - lastLog > 2000) {   // 诊断节流
             lastLog = GetTickCount();
             char rn[64] = {0};
             if (room) read_string((const char*)room + 0x40, rn, sizeof(rn));
             logf("hv88: room=%p %s", room, rn);
+            // 2026-12-13：0x88 在 1.2 里多数时候是 0——扫描 House 里所有 FurnitureGrid 指针，
+            // 找真正存「悬停房间」的字段（诊断用，节流）
+            unsigned long long base = (unsigned long long)hc_game_base();
+            if (base) {
+                for (int off = 0; off < 0x2000; off += 8) {
+                    void* p = *(void**)((char*)self + off);
+                    if (!p) continue;
+                    if (*(unsigned long long*)p == base + 0xF30988) {
+                        char rn2[64] = {0};
+                        read_string((const char*)p + 0x40, rn2, sizeof(rn2));
+                        logf("housefield +0x%X -> %p %s", off, p, rn2);
+                    }
+                }
+                // 2026-12-13：悬停房间也可能存在 House+0x20 指向的相机/视图对象里
+                void* sub = *(void**)((char*)self + 0x20);
+                if (sub) {
+                    for (int off = 0; off < 0x2000; off += 8) {
+                        void* p = *(void**)((char*)sub + off);
+                        if (!p) continue;
+                        if (*(unsigned long long*)p == base + 0xF30988) {
+                            char rn3[64] = {0};
+                            read_string((const char*)p + 0x40, rn3, sizeof(rn3));
+                            logf("subfield +0x%X -> %p %s", off, p, rn3);
+                        }
+                    }
+                }
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -8788,19 +9079,20 @@ static void __fastcall hook_class_update(void* self) {
 // 0x1ECBE0 入口：rcx=House, rdx = 本帧面板要显示的房间（House::update 尾部唯一调用）。
 static void* g_panelOrig = nullptr;
 static void* g_hoverRoomPanel = nullptr;
+static DWORD g_hoverRoomPanelTick = 0;
 static void __fastcall hook_room_panel(void* house, void* room) {
     __try {
         unsigned long long base = (unsigned long long)(hc_game_base());
-        if (room && base && *(unsigned long long*)room == base + 0xF2AB80 &&
+        unsigned long long vt = room ? *(unsigned long long*)room : 0ULL;
+        static DWORD lastLogD = 0;
+        if (GetTickCount() - lastLogD > 2000) {
+            lastLogD = GetTickCount();
+            logf("panelroom: rdx=%p vt=%p want=%p", room, (void*)vt, (void*)(base + 0xF30988));
+        }
+        if (room && base && vt == base + 0xF30988 &&
             *(unsigned char*)((char*)room + 0x61) != 0) {
-            g_hoverRoomPanel = room;
-            static DWORD lastLog = 0;
-            if (GetTickCount() - lastLog > 2000) {
-                lastLog = GetTickCount();
-                char rn[64] = {0};
-                read_string((const char*)room + 0x40, rn, sizeof(rn));
-                logf("panelroom: %s", rn);
-            }
+             g_hoverRoomPanel = room;
+             g_hoverRoomPanelTick = GetTickCount();
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     ((void(__fastcall*)(void*, void*))g_panelOrig)(house, room);
@@ -8822,54 +9114,58 @@ static void __fastcall hook_stw(void* self, void* out) {
 void* house_hover_room() {
     unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return nullptr;
+    // 2026-12-13：命中循环 hook（0x1EECBF）拿到的「本帧命中」（CatPlacementArea vtable 0xF30988），
+    // 不受 +0x88 的鼠标输入门控制，优先用。
+    {
+        void* h = (void*)g_hoverHit;
+        if (h) {
+            __try {
+                if (*(unsigned long long*)h == base + 0xF30988 &&
+                    *(unsigned char*)((char*)h + 0x61) != 0) return h;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
     // 优先用 0x1ECBE0 抓到的「面板显示的房间」（在所有门之后，最可靠）。
-    if (g_hoverRoomPanel) {
-        void* r = g_hoverRoomPanel;
-        if (*(unsigned long long*)r == base + 0xF2AB80) return r;
+    // 2026-12-13：这两个指针由游戏线程写、UI/渲染线程读，跨帧/跨场景可能已失效；
+    // 社区反馈「批量移动闪退」——解引用必须包 SEH，且超过 1 秒的缓存作废。
+    __try {
+        if (g_hoverRoomPanel && GetTickCount() - g_hoverRoomPanelTick < 1000) {
+            void* r = g_hoverRoomPanel;
+            if (*(unsigned long long*)r == base + 0xF30988) return r;
+        }
         g_hoverRoomPanel = nullptr;
-    }
-    // 其次 House::update hook 抓到的 this+0x88。
-    if (g_hoverRoom88) {
-        void* r = g_hoverRoom88;
-        if (*(unsigned long long*)r == base + 0xF2AB80) return r;
+        // 其次 House::update hook 抓到的 this+0x88。
+        if (g_hoverRoom88 && GetTickCount() - g_hoverRoom88Tick < 1000) {
+            void* r = g_hoverRoom88;
+            if (*(unsigned long long*)r == base + 0xF30988) return r;
+        }
         g_hoverRoom88 = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_hoverRoomPanel = nullptr;
+        g_hoverRoom88 = nullptr;
+        return nullptr;
     }
-    double mx = 0, my = 0;
+    // 2026-12-13：不再直调 0x995290（build 27215874 已漂移，直调会破坏栈 → 闪退）。
+    // 移动模式改为「屏幕矩形 → 房间名 → find_room_by_name」；这里不再吃鼠标世界坐标。
+    (void)base;
+    return nullptr;
+}
+
+// 2026-12-13：按房间名找当前房间对象（enum_rooms_ecs 表 + FurnitureGrid+0x40 名字）。
+static void* find_room_by_name(const char* name) {
+    if (!name || !name[0]) return nullptr;
+    unsigned long long base = (unsigned long long)hc_game_base();
+    if (!base) return nullptr;
     __try {
         static DWORD lastEnum = 0;
-        if (g_roomCount == 0 || GetTickCount() - lastEnum > 2000) {   // 每 2 秒刷新房间表（空房间也在内）
-            lastEnum = GetTickCount();
-            enum_rooms_ecs();
-        }
-        // 不 hook，手动调一次屏幕→世界坐标（House::update 用的同一函数）；主菜单不受影响。
-        if (g_house) {
-            void* obj = *(void**)((char*)g_house + 0x20);
-            if (obj) {
-                double out[2] = {0, 0};
-                ((void(*)(void*, void*))(base + 0x995290))(obj, out);
-                mx = out[0]; my = out[1];
-            }
-        }
+        if (g_roomCount == 0 || GetTickCount() - lastEnum > 2000) { lastEnum = GetTickCount(); enum_rooms_ecs(); }
         for (int i = 0; i < g_roomCount; i++) {
             void* room = g_roomAddrs[i];
             if (!room) continue;
-            if (*(unsigned long long*)room != base + 0xF2AB80) continue;
-            void* tr = *(void**)((char*)room + 0x38);
-            if (!tr) continue;
-            double x0 = *(double*)((char*)tr + 0x80);
-            double y0 = *(double*)((char*)tr + 0x88);
-            int w = *(int*)((char*)room + 0xF0);
-            int h = *(int*)((char*)room + 0xF4);
-            if (mx >= x0 && mx <= (double)(x0 + w) && my >= y0 && my <= (double)(y0 + h)) {
-                static DWORD hovLog = 0;
-                if (GetTickCount() - hovLog > 2000) {   // 诊断节流：每 2 秒一条
-                    hovLog = GetTickCount();
-                    char rn[64] = {0};
-                    read_string((const char*)room + 0x40, rn, sizeof(rn));
-                    logf("hover: mx=%.2f my=%.2f room=%s", mx, my, rn);
-                }
-                return room;
-            }
+            if (*(unsigned long long*)room != base + 0xF30988) continue;
+            char rn[64] = {0};
+            read_string((const char*)room + 0x40, rn, sizeof(rn));
+            if (rn[0] && strcmp(rn, name) == 0) return room;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return nullptr;
@@ -9726,11 +10022,12 @@ static void poll_console_cmd() {
         return;
     }
     if (!strcmp(lines[0], "__equip_item__")) {
+        unsigned long long ekey = 0;
         char itemId[64] = {0};
         int kind = 0;
-        if (lines[1][0]) sscanf_s(lines[1], "%63s %d", itemId, (unsigned)sizeof(itemId), &kind);
-        if (itemId[0]) equip_item_by_id(itemId, kind);
-        else logf("equip_item: usage line2 = '<itemId> <kind>'");
+        if (lines[1][0]) sscanf_s(lines[1], "%llu %63s %d", &ekey, itemId, (unsigned)sizeof(itemId), &kind);
+        if (ekey && itemId[0]) equip_item_by_id(ekey, itemId, kind);
+        else logf("equip_item: usage line2 = '<key> <itemId> <kind>'");
         return;
     }
     if (!strcmp(lines[0], "__equip__")) {
@@ -9790,6 +10087,17 @@ static void poll_console_cmd() {
     if (!strcmp(lines[0], "__move_cats__")) {
         int ref = lines[2][0] ? atoi(lines[2]) : 0;
         move_cats(lines[1], ref);
+        return;
+    }
+    // 2026-12-13 调试：走「UI 请求」路径（不经过鼠标点击），隔离「点击/ImGui 路径」与「select/move 逻辑」。
+    if (!strcmp(lines[0], "__ui_select__")) {
+        int k = lines[1][0] ? atoi(lines[1]) : 0;
+        if (k) house_select_request(k);
+        return;
+    }
+    if (!strcmp(lines[0], "__ui_move__")) {
+        int ref = lines[2][0] ? atoi(lines[2]) : 0;
+        if (lines[1][0]) house_move_request(lines[1], ref);
         return;
     }
     if (!strcmp(lines[0], "__undo_move__")) {
@@ -10087,6 +10395,9 @@ static void __fastcall hook_cat_list(void* self, void* a2, void* a3, void* a4) {
         __try {
             int k = (int)*(unsigned long long*)((char*)a2 + 0x80);
             hc_add_to_map(k, a2);
+            // 2026-12-13：抽屉猫实时高亮——游戏里点猫/焦点变化经过 SelectCat 时记 key
+            // （hCI 撤掉后 current_drawer_key 只能靠这里更新）。
+            if (k > 0 && k < 100000000) g_lastCatKey = k;
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     static DWORD lastTick = 0;
@@ -10450,9 +10761,9 @@ static DWORD WINAPI init_thread(LPVOID) {
     int hCD = install_verified("hCD", RVA_DRAWER_UPDATE, (void*)&hook_cat_drawer, (void**)&g_drawerOrig);
     // 2026-12-08：缓存游戏自己传给 GetCatDataByKey 的 map（game 全局失效的替代）
     int hGCD = install_verified("hGCD", RVA_GETCATDATA, (void*)&hook_getcatdata, (void**)&g_getcatOrig);
-    // 2026-12-08 10:2x A/B：hCI（0xE68F0）是 1.2「候选、待真机核」，从未验证签名；家园崩溃时先撤它
-    // int hCI = install_verified("hCI", RVA_CATINFO, (void*)&hook_cat_info, (void**)&g_infoOrig);
-    int hCI = 0; (void)hCI;
+    // 2026-12-13 重装测试：12-08 撤掉是「家园崩溃时先撤它」的 A/B 结论，不是签名失败。
+    // 0xE68F0 在新版本仍是函数起点（序言存 rcx/r8/r9，4 参数，与 detour 签名一致）。
+    int hCI = install_verified("hCI", RVA_CATINFO, (void*)&hook_cat_info, (void**)&g_infoOrig);
     int hCL = install_verified("hCL", RVA_SELECTCAT, (void*)&hook_cat_list, (void**)&g_listOrig);
     // 屏幕→家园世界坐标 hook 撤掉（主菜单也走 0x995290，hook 破坏主菜单鼠标）。
     // int hSTW = hc_install(0x995290, 0, (void*)&hook_stw, (void**)&g_stwOrig, 10, OWNER);
@@ -10466,8 +10777,18 @@ static DWORD WINAPI init_thread(LPVOID) {
     if (noHouseHook) {
         logf("house hooks disabled by run\\no_househook.flag");
     } else {
-        int hHU = install_verified("hHU", 0x1EE5A0, (void*)&hook_house_update, (void**)&g_hupOrig);
-        int hRP = install_verified("hRP", 0x1ECBE0, (void*)&hook_room_panel, (void**)&g_panelOrig);
+        // 2026-12-13 重定位（子智能体 RTTI 证实）：House::update 真正的 vtable 槽 = 0x1EE770
+        // （House vtable 0xF44248 slot10，RTTI .?AVHouse@glaiel@@）；0x1ECDC0 只是它调用的 UI
+        // 子函数（不读 rdx、不碰 House+0x88）——上次 hook 0x1ECDC0 读 0x88 失败就是这个原因。
+        int hHU = install_verified("hHU", 0x1EE770, (void*)&hook_house_update, (void**)&g_hupOrig);
+        // 2026-12-13：0x1EECBF 的 stub 内点 hook 在 Mewjector 链下跳转错位（进家园崩 0x1EECCB），
+        // 先关掉；等确认后端对「函数内点」的 trampoline 语义再开（或换 MinHook 直装）。
+        // build_hit_stub();
+        // int hHit = hc_install(0x1EECBF, 0, (void*)g_hitStub, (void**)&g_hitTramp, 100, "mewobs");
+        // logf("hook hitpoint rva=0x1EECBF ok=%d", hHit);
+        // 2026-12-13：hRP 装 0x1ECDC0（1.2a 的 0x1ECBE0/rdx 方案等价物）——入口 rdx = [House+0x88]
+        // ?: 本帧命中（0x1EF209 唯一调用点）。MJ 站点按 LDE 解码到指令边界，函数起点序言可安全覆盖。
+        int hRP = install_verified("hRP", 0x1ECDC0, (void*)&hook_room_panel, (void**)&g_panelOrig);
     }
     // 2026-12-06 23:3x：场景 tick——地图/升级屏 update（装备屏用上面的 hAf，家园用 hHU）。
     int hMapUp = install_verified("hMapUp", RVA_MAP_UPDATE, (void*)&hook_map_update, (void**)&g_mapUpOrig);

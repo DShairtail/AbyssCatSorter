@@ -177,8 +177,10 @@ static LRESULT CALLBACK wndproc_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const bool mouse_event = (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || msg == WM_MOUSELEAVE;
             if (mouse_event && io.WantCaptureMouse) {
                 if (msg == WM_MOUSEMOVE) {
-                    // 让 SDL 认为指针在窗外（它自己会读 GetCursorPos 更新缓存，吞消息不够）。
-                    return CallWindowProcW(g_old_wndproc, h, msg, wp, MAKELPARAM(-32000, -32000));
+                    // 2026-12-13：不再把坐标改写成 -32000 发给游戏——游戏 1.2 的 House::update
+                    // 在异常鼠标坐标下会在 string 拷贝处崩（社区反馈「点面板/移动时闪退」）。
+                    // 直接吞掉；SDL 的指针缓存由下一帧真实 move 修正。
+                    return 0;
                 }
                 return 0;   // 按钮/滚轮/双击：不给游戏
             }
@@ -271,9 +273,8 @@ static bool init_imgui() {
     install_wndproc();
     g_imgui_ready = true;
     logf("overlay: imgui ready hwnd=%p gl_bindfb=%p", g_hwnd, (void*)p_glBindFramebuffer);
-    // 隐藏系统光标（游戏用 SDL 软件光标；系统光标会和 ImGui 光标叠成两个）
-    while (ShowCursor(FALSE) >= 0) {}
-    logf("overlay: system cursor hidden");
+    // 2026-12-13：不再在 init 时隐藏系统光标——旧行为压到底且从不恢复，社区反馈「吞游戏内光标」。
+    // 现在由 render_frame 按「面板是否捕获鼠标」切换（set_sys_cursor_hidden）。
     return true;
 }
 
@@ -353,6 +354,16 @@ static float g_pendingScale = 1.0f;
 void request_ui_scale(float s) { g_pendingScale = s; InterlockedExchange(&g_pendingScaleSet, 1); }
 bool  g_settingsOpen = false;
 int   g_cursorMode = 1;      // 0=始终游戏光标；1=面板内软件光标（默认）
+// 2026-12-13：系统光标可见性状态。旧代码 init 时 while(ShowCursor(FALSE)) 一压到底、从不恢复，
+// 社区反馈「用 mod 登录后吞游戏内光标」。现在只在面板捕获鼠标（且软件光标开启）时隐藏，其余恢复。
+static bool g_sysCursorHidden = false;
+static void set_sys_cursor_hidden(bool want) {
+    if (want == g_sysCursorHidden) return;
+    if (want) { while (ShowCursor(FALSE) >= 0) {} }
+    else      { while (ShowCursor(TRUE) <= 0) {} }
+    g_sysCursorHidden = want;
+    logf("overlay: sys cursor hidden=%d", (int)want);
+}
 
 // 杂项：固定存在的一组条件（活/死、性欲、近亲、攻击性、生长期、房间、年龄、性向）。
 MiscEntry g_misc[8] = {
@@ -451,6 +462,8 @@ static void row_set_selected(int i, bool want) {
 static ImVec2 g_moveBtnPos = ImVec2(0, 0);
 static bool   g_moveWasDown = false;   // 全局左键上一帧状态
 static bool   g_moveWasRDown = false;
+static void*  g_moveHoverCache = nullptr;   // 移动模式最近一次有效悬停房间（点击瞬间 0x88 可能被清 0）
+static DWORD  g_moveHoverTick = 0;
 
 // 房间屏幕矩形（客户区坐标；2026-12-03 从家园截图估算，待校准）。
 struct RoomRect { const char* name; float x0, y0, x1, y1; };
@@ -466,6 +479,18 @@ static int detect_room_at(float sx, float sy) {
     for (int i = 0; i < 5; i++) {
         RoomRect& r = g_roomRects[i];
         if (sx >= r.x0 && sx <= r.x1 && sy >= r.y0 && sy <= r.y1) return i;
+    }
+    return -1;
+}
+// 2026-12-13：g_roomRects 是 12-03 客户区约 2000x896 下估的；按当前客户区缩放后再判定。
+static int detect_room_at_scaled(float sx, float sy) {
+    RECT rc{};
+    if (!g_hwnd || !GetClientRect(g_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return detect_room_at(sx, sy);
+    float sw = (float)rc.right / 2000.0f;
+    float sh = (float)rc.bottom / 896.0f;
+    for (int i = 0; i < 5; i++) {
+        RoomRect& r = g_roomRects[i];
+        if (sx >= r.x0 * sw && sx <= r.x1 * sw && sy >= r.y0 * sh && sy <= r.y1 * sh) return i;
     }
     return -1;
 }
@@ -1984,12 +2009,11 @@ static void draw_test_panel() {
         if (g_leftWidth > maxw) g_leftWidth = maxw;
         ImGui::SameLine();
     }
-    ImGui::BeginChild("results_child", ImVec2(0, -40), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-    draw_results_table();
-    ImGui::EndChild();
-    // 移动模式：按钮→鼠标粗虚线；右键取消；左键点房间执行（GetAsyncKeyState 全局键状态，窗口外也可靠）
+    // 移动模式：点游戏画面里的房间（纯 hook：只信 hHU 的 House+0x88）。
+    // 2026-12-13：点击瞬间 0x88 可能被清 0（实测），每帧缓存最近一次有效悬停房间，点击时用缓存。
     if (g_moveMode) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        { void* hv = house_hover_room(); if (hv) { g_moveHoverCache = hv; g_moveHoverTick = GetTickCount(); } }
         POINT pt{};
         GetCursorPos(&pt);
         ScreenToClient(g_hwnd, &pt);
@@ -2008,12 +2032,15 @@ static void draw_test_panel() {
             g_moveMode = false;
         } else if (lclick) {
             if (outside) {
-                g_moveMode = false;   // 窗口外点击 = 取消（防误操作/防卡死）
+                g_moveMode = false;   // 窗口外点击 = 取消
             } else if (ImGui::GetIO().WantCaptureMouse) {
-                g_moveMode = false;   // 点在面板上 = 取消（否则会一直吞鼠标）
+                g_moveMode = false;   // 点在面板上 = 取消
             } else {
-                // 悬停房间由游戏自己判定（鼠标世界坐标 + 房间 AABB）。
-                void* hov = house_hover_room();
+                // 纯 hook：hHU 的 House+0x88。用 2 秒内缓存（点击瞬间可能被清 0）。
+                void* hov = g_moveHoverCache;
+                if (hov && (DWORD)(GetTickCount() - g_moveHoverTick) > 2000) hov = nullptr;
+                if (!hov) hov = house_hover_room();
+                logf("move_click: hov=%p cache=%p", hov, g_moveHoverCache);
                 if (hov) {
                     char csv[2048] = {0};
                     size_t off = 0;
@@ -2024,11 +2051,16 @@ static void draw_test_panel() {
                         if (off >= sizeof(csv) - 16) break;
                     }
                     if (off > 0) house_move_request(csv, 0, hov);
+                } else {
+                    logf("move_click: no hover room (cursor not over a room right now)");
                 }
-                g_moveMode = false;   // 不管点没点中房间，左键一次就退出
+                g_moveMode = false;   // 左键一次就退出
             }
         }
     }
+    ImGui::BeginChild("results_child", ImVec2(0, -40), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    draw_results_table();
+    ImGui::EndChild();
     // 底部拖动条（贴窗口底，宽度=窗口宽）
     {
         ImVec2 wp = ImGui::GetWindowPos();
@@ -2122,6 +2154,8 @@ static void render_frame() {
     }
     if ((g_frames % 120) == 1) house_view_refresh();   // 每 2 秒请求一次数据刷新（游戏线程重建）
     if (g_visible) { draw_test_panel(); draw_settings_window(); draw_host_panel(); } else g_panelShown = false;
+    // 2026-12-13：面板捕获鼠标（软件光标模式）时隐藏系统光标；面板外/关闭时恢复游戏光标。
+    set_sys_cursor_hidden(g_visible && g_panelShown && g_cursorMode == 1 && ImGui::GetIO().WantCaptureMouse);
     ImGui::Render();
 
     int vp[4] = {0, 0, 0, 0};

@@ -42,7 +42,7 @@ is a snapshot of the same version).
 2. Double-click AbyssCatSorter-@VERSION@\AbyssCatSorter\install.bat
    (it copies the mod into <game>\mewobs_mod\AbyssCatSorter and reads your save).
 3. Double-click launch.bat (Chinese UI) or launch_EN.bat (English UI), press 1.
-4. In the game's house screen, press F8.
+4. Enter the house — the panel shows by default (F8 toggles it).
 
 ## 4. If install.bat does not run
 
@@ -72,7 +72,7 @@ this mod folder.
 2. Steam 里右键 Mewgenics -> 属性 -> 测试版，切到 1.2。
 3. 解压完整包，双击 AbyssCatSorter-@VERSION@\AbyssCatSorter\install.bat。
 4. 双击 launch.bat（中文）或 launch_EN.bat（英文），按 1。
-5. 进游戏家园，按 F8。
+5. 进游戏家园，面板默认显示（按 F8 显示/隐藏）。
 
 安装不了：把解压出的 AbyssCatSorter 文件夹全部内容复制到
 <游戏目录>\mewobs_mod\AbyssCatSorter\，再跑 tools\python\python.exe tools\house_abilities.py，

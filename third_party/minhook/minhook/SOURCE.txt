@@ -1,0 +1,5 @@
+MinHook (https://github.com/TsudaKageyu/minhook)
+Downloaded: 2026-12-13, branch master zip (https://github.com/TsudaKageyu/minhook/archive/refs/heads/master.zip)
+License: BSD 2-Clause (see LICENSE.txt)
+Files used: include/MinHook.h, src/hook.c, src/trampoline.c, src/buffer.c, src/hde/hde64.c (+ headers)
+Built into mewobs.dll via build.cmd; used only by src/hook_compat.cpp when Mewjector is absent.

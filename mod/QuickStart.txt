@@ -1,5 +1,8 @@
 Abyss Cat Sorter — Quick Start
 
+（可选）前置 Mewjector：装了更好（能和 RogueMode 等 Mewjector mod 共存）；没装也能用——
+dll 内置了 hook 引擎。装了的话，游戏目录里会有 version.dll 和 chainloader.ini。
+
 1. 双击 AbyssCatSorter-<版本>\AbyssCatSorter\install.bat（不需要安装器 exe），等它显示「安装完成」。
    它会把 mod 内容复制到「游戏目录\mewobs_mod\AbyssCatSorter\」
    （游戏目录：Steam → 库 → Mewgenics → 右键「管理」→「浏览本地文件」）。

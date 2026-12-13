@@ -8,11 +8,14 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <ctime>
 #include <algorithm>
+#include <string>
 
 #include "roster_core.h"
 #include "catdata.h"
 #include "mewjector.h"
+#include "hook_compat.h"
 #include "house_overlay.h"
 #include "house_view.h"
 #include "house_filter.h"
@@ -165,6 +168,18 @@ static void scene_watch();         // 场景变化事件（2026-12-06）
 static void state_report(bool quiet);   // 2026-12-09 状态机：scene_watch 每 500ms 兜底写 game_state.json
 static void read_rogue_state();
 static void poll_rogue_state();    // 定义在 read_rogue_state 后；hook_frame/init_thread 调用
+static void poll_brain_auto();     // 2026-12-11：自动托管状态机（hook_13d230 记录 → 帧回调托管）
+static void host_save_config();    // 2026-12-11：托管配置保存（run\host_config.json）
+static int  host_name_of(void* ch, char* out, int cap);   // 2026-12-11：角色显示名
+static int  host_name_in_list(const char* name);          // 2026-12-12：托管名单判定（前向）
+static void weight_over_apply(void* ch, const char* catName);   // 2026-12-11：两级权重偏好应用
+static void weight_over_set(const char* cat, const char* key, double v);   // 2026-12-11：权重偏好写入
+static void stage_apply_at_turn(void* ch);   // 2026-12-11：阶段机（回合开始应用焦点+权重）
+static void brain_unhost_char(void* ch);   // 2026-12-11：endTurn 前结束托管（交回 PlayerBrain，原生隐藏面板）
+static void saved_brain_remove(void* ch);  // 2026-12-11：结束托管后从 saved 表移除（否则下回合被当成已托管）
+static void poll_host_pending();   // 2026-12-11：面板/命令的托管请求（游戏线程执行）
+static void host_snapshot();       // 2026-12-11：我方单位快照（overlay 面板用）
+static void turn_state_write();    // 2026-12-11：回合信息实时落盘（run\turn_state.json，当前+后续，过滤死亡）
 
 static int g_sampleEvery = 15;   // frames; ~4 samples/sec at 60fps
 
@@ -217,6 +232,7 @@ char* mp_dup(const char* rel) {
 static INIT_ONCE g_logOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_logCS;
 static BOOL CALLBACK log_cs_init(PINIT_ONCE, PVOID, PVOID*) { InitializeCriticalSection(&g_logCS); return TRUE; }
+static void maybe_rotate_big();   // 前置声明（定义在 logf 之后的 rotate 区）
 void logf(const char* fmt, ...) {
     InitOnceExecuteOnce(&g_logOnce, log_cs_init, nullptr, nullptr);
     EnterCriticalSection(&g_logCS);
@@ -229,7 +245,46 @@ void logf(const char* fmt, ...) {
         va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
         fputc('\n', f); fclose(f);
     }
+    static int cnt = 0;
+    if (++cnt % 500 == 0) maybe_rotate_big();
     LeaveCriticalSection(&g_logCS);
+}
+
+// 2026-12-13：按 fuzz_test 归档日志——每次开始新的 fuzz_test 时，把当前 mewobs.log 改名归档到
+// run\logs\mewobs.YYYYMMDD-HHMMSS[-N].log，新 fuzz 从空日志开始。避免单文件无限增长。
+// 调用者必须已持有 g_logCS（logf 内部调用时）或用 rotate_log_now 包装。
+static void rotate_log_raw() {
+    const char* dir = mp("run\\logs");
+    CreateDirectoryA(dir, nullptr);
+    const char* path = mp("run\\mewobs.log");
+    SYSTEMTIME st; GetLocalTime(&st);
+    char arch[512];
+    for (int k = 0; k < 100; ++k) {
+        if (k == 0) {
+            _snprintf_s(arch, sizeof(arch), _TRUNCATE,
+                        "run\\logs\\mewobs.%04d%02d%02d-%02d%02d%02d.log",
+                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        } else {
+            _snprintf_s(arch, sizeof(arch), _TRUNCATE,
+                        "run\\logs\\mewobs.%04d%02d%02d-%02d%02d%02d-%d.log",
+                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, k);
+        }
+        const char* ap = mp(arch);
+        if (MoveFileA(path, ap)) break;
+    }
+}
+static void rotate_log_now() {
+    EnterCriticalSection(&g_logCS);
+    rotate_log_raw();
+    LeaveCriticalSection(&g_logCS);
+}
+// logf 内调用（已持锁）：单文件 >50MB 强制切分
+static void maybe_rotate_big() {
+    const char* path = mp("run\\mewobs.log");
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return;
+    if (fad.nFileSizeLow < 50u * 1024u * 1024u) return;
+    rotate_log_raw();
 }
 
 static void dump_json(const char* ev, const char* extra) {
@@ -244,11 +299,62 @@ static void dump_json(const char* ev, const char* extra) {
 }
 
 // --- state ---------------------------------------------------------------------
-static MewjectorAPI g_mj;
 static bool  g_frameOn = true, g_turnOn = true;
 static void* g_tc = nullptr;              // TurnControl*
 static volatile LONG g_frameCount = 0;
 static volatile LONG g_unitSeq = 0;       // short ids for units
+
+// 2026-12-11 回合历史：本场已发生的行动序列（供查阅/复盘）。
+// 信息层（dump_turn_order）过滤死亡；记录层（这里）保留完整经历，不随死亡抹除。
+// 空 actor 的 endTurn = 环境在轮末结算（如沙尘暴），记录为 env，不丢弃。
+struct TurnRec { int round; const void* ch; char name[64]; int kind; char t[16]; };
+static TurnRec g_turnRec[512];
+static volatile LONG g_turnRecN = 0;
+static volatile LONG g_turnRound = 0;
+static void turn_rec_clear() { g_turnRecN = 0; g_turnRound = 0; }
+static void turn_rec_add(const void* ch, const char* nm, int kind) {
+    LONG n = g_turnRecN;
+    if (n >= 512) return;
+    TurnRec& r = g_turnRec[n];
+    // 轮数以游戏自己的计数（TC+0x158）为准；读不到再退回自算值。
+    r.round = g_tc ? rdv<int>(g_tc, off::TC_GameRound, (int)g_turnRound) : (int)g_turnRound;
+    r.ch = ch;
+    strncpy_s(r.name, (nm && nm[0]) ? nm : (ch ? "?" : "<env>"), sizeof(r.name) - 1);
+    r.kind = kind;
+    SYSTEMTIME st; GetLocalTime(&st);
+    _snprintf_s(r.t, sizeof(r.t), _TRUNCATE, "%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    g_turnRecN = n + 1;
+    // 实时追加到 run\turn_history.jsonl（记录层；低频率，每行动一行）
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\turn_history.jsonl"), "a") == 0 && f) {
+        fprintf(f, "{\"ev\":\"turn\",\"round\":%d,\"name\":\"%s\",\"ptr\":\"%p\",\"kind\":%d,\"env\":%s,\"t\":\"%s\"}\n",
+                r.round, r.name, ch, kind, ch ? "false" : "true", r.t);
+        fclose(f);
+    }
+}
+// 战斗开始：重置本场回合历史（内存 + 文件）。
+static void turn_hist_reset() {
+    turn_rec_clear();
+    g_turnRound = 1;   // 第 1 回合
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\turn_history.jsonl"), "w") == 0 && f) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(f, "{\"ev\":\"battleStart\",\"t\":\"%04d-%02d-%02d %02d:%02d:%02d\"}\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        fclose(f);
+    }
+}
+// 记录层事件：倒下（down）/ 复活（revive）。回合用游戏轮数。
+static void turn_hist_event(const char* ev, const char* name) {
+    int round = g_tc ? rdv<int>(g_tc, off::TC_GameRound, (int)g_turnRound) : (int)g_turnRound;
+    SYSTEMTIME st; GetLocalTime(&st);
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\turn_history.jsonl"), "a") == 0 && f) {
+        fprintf(f, "{\"ev\":\"%s\",\"round\":%d,\"name\":\"%s\",\"t\":\"%02d:%02d:%02d\"}\n",
+                ev, round, (name && name[0]) ? name : "?", st.wHour, st.wMinute, st.wSecond);
+        fclose(f);
+    }
+}
 
 struct UnitSnap {
     const void* ch = nullptr;
@@ -454,6 +560,117 @@ static void scan_char(const void* ch) {
     }
 }
 
+// 2026-12-12：holder list 全量 dump（每轮重置/快照的前置观测）。
+static void holder_dump() {
+    if (!g_tc) { logf("heldump: no tc"); return; }
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    const void* list   = rdp(holder, off::Holder_List);
+    if (!list) { logf("heldump: no list"); return; }
+    uint32_t count = rdv<uint32_t>(list, off::List_Count, 0);
+    const void* data = rdp(list, off::List_Data);
+    logf("heldump: count=%u data=%p", count, data);
+    for (uint32_t i = 0; i < count && i < 64; ++i) {
+        const void* ch = rdp(data, i * sizeof(void*));
+        if (!ch) { logf("heldump: [%u] null", i); continue; }
+        char nm[64] = {0};
+        read_wstring((const char*)ch + off::Ch_DisplayName, nm, sizeof(nm));
+        logf("heldump: [%u] %p %s team=%d hp=%d kind=%d dead=%d", i, ch, nm,
+             (int)rdv<short>(ch, off::Ch_Team, -1), rdv<int>(ch, off::Ch_HP, -1),
+             rdv<int>(ch, off::Ch_Kind, -1), (int)rdv<unsigned char>(ch, off::Ch_Dead, 0));
+    }
+}
+
+// 2026-12-12：holder 诊断探针 —— 入口/装场后/手动三处取数，判定快照为何读到 cap=0/count=-1。
+// 只读。打前 0x28 字节 hex + list 三字段 + 前 8 个元素，足够分辨「空 list / 新 list / 垃圾指针」。
+static void* g_diagLastHolder = nullptr;
+static void holder_diag(const char* tag) {
+    if (!g_tc) { logf("hdiag[%s]: no tc", tag); return; }
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    if (!holder) { logf("hdiag[%s]: no holder tc=%p scene=%p sub=%p", tag, g_tc, scene, sub); return; }
+    const void* arr = rdp(holder, off::Holder_List);
+    char hex[2 * 0x28 + 1] = {0};
+    __try {
+        for (int i = 0; i < 0x28; ++i) _snprintf_s(hex + i * 2, 3, _TRUNCATE, "%02x", ((const unsigned char*)arr)[i]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { hex[0] = 0; }
+    int cap = -2, count = -2; void* data = nullptr;
+    __try {
+        cap   = *(int*)((char*)arr + 8);
+        count = *(int*)((char*)arr + 0xC);
+        data  = *(void**)((char*)arr + 0x10);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    logf("hdiag[%s]: tc=%p holder=%p prevHolder=%p arr=%p cap=%d count=%d data=%p",
+         tag, g_tc, holder, g_diagLastHolder, arr, cap, count, data);
+    logf("hdiag[%s]: arrhex=%s", tag, hex);
+    if (data && count > 0 && count <= 256) {
+        int shown = 0;
+        for (int i = 0; i < count && shown < 8; ++i) {
+            const void* ch = rdp(data, i * sizeof(void*));
+            if (!ch) continue;
+            char nm[64] = {0};
+            read_wstring((const char*)ch + off::Ch_DisplayName, nm, sizeof(nm));
+            logf("hdiag[%s]: [%d] %p %s team=%d hp=%d kind=%d dead=%d", tag, i, ch, nm,
+                 (int)rdv<short>(ch, off::Ch_Team, -1), rdv<int>(ch, off::Ch_HP, -1),
+                 rdv<int>(ch, off::Ch_Kind, -1), (int)rdv<unsigned char>(ch, off::Ch_Dead, 0));
+            ++shown;
+        }
+    }
+    g_diagLastHolder = (void*)holder;
+}
+
+// 2026-12-12：holder 统计（不看前 8 个，直接数种类/队伍）——判断「我方猫什么时候进 list」。
+static void holder_stat(const char* tag) {
+    if (!g_tc) { logf("hstat[%s]: no tc", tag); return; }
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    if (!holder) { logf("hstat[%s]: no holder tc=%p", tag, g_tc); return; }
+    const void* arr = rdp(holder, off::Holder_List);
+    int cap = -2, count = -2; void* data = nullptr;
+    __try {
+        cap   = *(int*)((char*)arr + 8);
+        count = *(int*)((char*)arr + 0xC);
+        data  = *(void**)((char*)arr + 0x10);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    int nCat = 0, nSummon = 0, nEnemy = 0, nStatic = 0, nDead = 0, nOther = 0;
+    char cats[1024] = {0};
+    if (data && count > 0 && count <= 512) {
+        for (int i = 0; i < count; ++i) {
+            const void* ch = rdp(data, i * sizeof(void*));
+            if (!ch) continue;
+            int kind = rdv<int>(ch, off::Ch_Kind, -1);
+            int team = (int)rdv<short>(ch, off::Ch_Team, -1);
+            int dead = (int)rdv<unsigned char>(ch, off::Ch_Dead, 0);
+            if (dead) ++nDead;
+            if (kind == 4) ++nStatic;
+            else if (kind == 3) {
+                ++nCat;
+                if (team == 1) {   // 只记我方猫（避免召唤/敌猫混淆）
+                    char nm[64] = {0};
+                    read_wstring((const char*)ch + off::Ch_DisplayName, nm, sizeof(nm));
+                    int hp = rdv<int>(ch, off::Ch_HP, -1);
+                    size_t off2 = strnlen(cats, sizeof(cats) - 1);
+                    _snprintf_s(cats + off2, sizeof(cats) - off2, _TRUNCATE, "%s%s(hp%d%s)",
+                                off2 ? " " : "", nm, hp, dead ? ",dead" : "");
+                }
+            }
+            else if (kind == 0) ++nSummon;
+            else if (kind == 1 || kind == 2) ++nEnemy;
+            else ++nOther;
+            (void)team;
+        }
+    }
+    logf("hstat[%s]: tc=%p holder=%p cap=%d count=%d cat=%d summon=%d enemy=%d static=%d other=%d dead=%d",
+         tag, g_tc, holder, cap, count, nCat, nSummon, nEnemy, nStatic, nOther, nDead);
+    logf("hstat[%s]: cats=[%s]", tag, cats);
+    static int s_lastCatN = -1;
+    if (s_lastCatN >= 0 && nCat < s_lastCatN) logf("hstat[%s]: *** CAT DROP %d -> %d ***", tag, s_lastCatN, nCat);
+    if (nCat > s_lastCatN) s_lastCatN = nCat;
+}
+
 static void snapshot() {
     if (!g_tc) return;
     const void* scene  = rdp(g_tc, off::TC_Scene);
@@ -518,6 +735,7 @@ static void snapshot() {
     if (!g_battleActive) {
         g_battleActive = true;
         dump_json("battleStart", "");
+        turn_hist_reset();   // 2026-12-11：新一场战斗 → 清空回合历史
         logf("battle start detected");
     }
 
@@ -528,6 +746,8 @@ static void snapshot() {
             emit_unit_full(cur[i], first ? "unitInit" : "unitNew");
             continue;
         }
+        if (!first && p->dead != cur[i].dead)
+            turn_hist_event(cur[i].dead ? "down" : "revive", cur[i].name);   // 记录层：倒下/复活
         if (!first) emit_change(*p, cur[i]);
     }
     for (int i = 0; i < g_prevN; ++i) {
@@ -728,12 +948,16 @@ static void __fastcall hook_frame(void* self) {
         __try { snapshot(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         __try { poll_console_cmd(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         __try { poll_pending_event(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { turn_state_write(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     if (g_frameOrig) g_frameOrig(self);
     // 2026-12-08 19:5x：collar_scan 自动触发已关——每次全内存扫 2GB（日志 collar_scan scanned=2048MB，
     // 每 1-2 分钟一次，是带鱼报告的操作卡顿源）。项圈界面需要时用 `__collar__` 命令手动扫。
     if (f % 15 == 0) {
         __try { poll_rogue_state(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { poll_brain_auto(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { poll_host_pending(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { host_snapshot(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         __try { scene_watch(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         __try { poll_lvlup_wait(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
@@ -741,6 +965,20 @@ static void __fastcall hook_frame(void* self) {
 
 static void __fastcall hook_nextturn(void* self) {
     g_tc = self;
+    // 2026-12-11：本轮耗尽（从 cur 沿 next 跳过 type==7 后到达 head）→ NextTurn 会重建队列 = 新一回合。
+    {
+        const void* head = rdp(self, off::TC_PlanHead);
+        const void* cur  = rdp(self, off::TC_PlanCur);
+        if (head && cur) {
+            const void* p = rdp(cur, off::Plan_Next);
+            int guard = 0;
+            while (p && p != head && guard++ < 64) {
+                if (rdv<int>(p, off::Plan_Type, 0) != 7) break;
+                p = rdp(p, off::Plan_Next);
+            }
+            if (!p || p == head) ++g_turnRound;
+        }
+    }
     const void* actor = rdp(self, off::TC_CurActor);
     char extra[320];
     if (actor) {
@@ -757,11 +995,41 @@ static void __fastcall hook_nextturn(void* self) {
         _snprintf_s(extra, sizeof(extra), _TRUNCATE, "\"tc\":\"%p\"", self);
     }
     dump_json("NextTurn", extra);
-    logf("NextTurn tc=%p actor=%p", self, actor);
+    logf("NextTurn tc=%p actor=%p seq158=%d", self, actor, rdv<int>(self, off::TC_GameRound, -1));
     if (g_nextTurnOrig) g_nextTurnOrig(self);
 }
 
+// 2026-12-11：托管操控——按模式改写 GetChoice 的返回（TurnAction），hook 返回前改，下游 0x13D3D0 拷贝的就是改后的。
+// mode: 0=record, 1=force_end（强制 endTurn）, 2=allowlist（只允许指定技能名）, 3=freeze（执行层丢弃动作=等待）
+// 定义放这里（hook_apply 和 hook_brain_getchoice 都用）。
+static int g_aiMode = 0;
+static char g_aiModeSkill[64] = {0};
+static void* g_aiModeActor = nullptr;   // 仅该 Character 生效；null=所有 AI
+// 2026-12-11：托管「自动暂停」——watch 命中某动作后自动 freeze（停住，等外部决策/恢复）。
+// kind: 0=off 1=skill 2=type 3=actor(名)
+static int g_watchKind = 0;
+static char g_watchVal[64] = {0};
+static int g_watchType = 0;
+// 2026-12-11：dll 直调 ApplyTurnAction 时置位——执行层拦截（freeze/allowlist）放行我们自己的指令（如 __endturn__）。
+static bool g_selfCall = false;
+// 2026-12-11：恢复 brain 后重建玩家技能面板（ui-panel：0x13D230 置 brain+0x3DC，0x7988B0 RefreshButtons）。
+static void brain_refresh_ui(void* brain, void* ch);
+// 2026-12-11：指令通道——缓存最近 8 次动作的 ability（名 + 指针 + actor），供 __battle_submit_skill__ 复用。
+static const void* g_lastAbil[8] = {};
+static void* g_lastAbilActor[8] = {};
+static char g_lastAbilName[8][64] = {};
+static int g_lastAbilN = 0;
+// 2026-12-11：退出托管——保存每个角色换 brain 前的旧 brain（PlayerBrain），供恢复。
+static void* g_savedBrainChar[16] = {};
+static void* g_savedBrain[16] = {};
+static int g_savedBrainN = 0;
 // TurnAction (mgmp_turnaction.h): +0x00 type, +0x08 ability*, +0x10 target, +0x18 dir, +0x20 actor*
+// 2026-12-11：指令通道缓存——最近一次 DefaultMove 的 ability* 与 actor（构造移动指令时复用）。
+// +0x04 是可变字段（实测 0x226 / 0x21f 都出现过），改成缓存最近的存活值，不再硬编码。
+static const void* g_lastMoveAbility = nullptr;
+static const void* g_lastMoveActor = nullptr;
+static unsigned int g_lastTa04 = 0x226;
+static unsigned int g_lastMoveTa04 = 0;   // 与 g_lastMoveAbility 同一次真实移动的 +0x04
 static void __fastcall hook_apply(void* self, const void* ta) {
     if (ta) {
         __try {
@@ -779,20 +1047,2288 @@ static void __fastcall hook_apply(void* self, const void* ta) {
             }
             char oname[64] = {0};
             int ohp = -1, omana = -1;
+            g_lastTa04 = *(const unsigned int*)((const char*)ta + 0x04);
+            if (!strcmp(aname, "DefaultMove")) {   // 缓存移动 ability，供 __battle_move__ 复用
+                g_lastMoveAbility = ability;
+                g_lastMoveActor = actor;
+                g_lastMoveTa04 = *(const unsigned int*)((const char*)ta + 0x04);
+            }
+            {   // 缓存任意 ability（名/指针/actor），供 __battle_submit_skill__ 复用
+                int slot = g_lastAbilN % 8;
+                g_lastAbil[slot] = ability;
+                g_lastAbilActor[slot] = (void*)actor;
+                strcpy_s(g_lastAbilName[slot], aname);
+                ++g_lastAbilN;
+            }
             if (actor) {
                 read_wstring((const char*)actor + off::Ch_DisplayName, oname, sizeof(oname));
                 ohp = rdv<int>(actor, off::Ch_HP, -1);
                 omana = rdv<int>(actor, off::Ch_Mana, -1);
             }
-            char extra[640];
+            char hex[2 * 0x40 + 1] = {0};
+            {
+                const unsigned char* p = (const unsigned char*)ta;
+                for (int i = 0; i < 0x40; ++i) {
+                    _snprintf_s(hex + i * 2, 3, _TRUNCATE, "%02x", p[i]);
+                }
+            }
+            char extra[900];
             _snprintf_s(extra, sizeof(extra), _TRUNCATE,
-                "\"type\":%u,\"actor\":\"%p\",\"name\":\"%s\",\"ability\":\"%s\",\"tx\":%d,\"ty\":%d,\"dx\":%d,\"dy\":%d,\"hp\":%d,\"mana\":%d",
-                type, actor, oname, aname, tx, ty, dx, dy, ohp, omana);
+                "\"type\":%u,\"actor\":\"%p\",\"name\":\"%s\",\"ability\":\"%s\",\"tx\":%d,\"ty\":%d,\"dx\":%d,\"dy\":%d,\"hp\":%d,\"mana\":%d,\"ta_raw\":\"%s\"",
+                type, actor, oname, aname, tx, ty, dx, dy, ohp, omana, hex);
             dump_json(type == 3 ? "endTurn" : "action", extra);
             logf("action type=%u actor=%p %s ability=%s target=%d,%d", type, actor, oname, aname, tx, ty);
+            if (type == 3) {   // 2026-12-11：本回合结束 → 记入回合历史（记录层，不因死亡抹除）
+                if (actor) turn_rec_add(actor, oname, 3);
+                else if (g_battleActive) turn_rec_add(nullptr, "<env>", 3);   // 空 actor = 环境轮末结算（沙尘暴等）
+                int team = actor ? (int)rdv<short>((const void*)actor, off::Ch_Team, -1) : -1;
+                // 2026-12-12：unhost 也只对托管名单里的真猫——召唤物（乌鸦/跳蚤）的 brain 没被我们换过，
+                // 对它们 unhost 会恢复出空函数指针（CRASH rva=0，22:09:56 实测）。
+                if (team == 1) {
+                    char uname[64] = {0};
+                    __try { host_name_of((void*)actor, uname, sizeof(uname)); } __except (EXCEPTION_EXECUTE_HANDLER) { uname[0] = 0; }
+                    if (uname[0] && host_name_in_list(uname)) {
+                        // 2026-12-12：fuzz 模式单位每轮重建，saved old brain 可能已释放 → unhost 恢复会空指针崩
+                        // （22:16:02 实测）。测试模式下跳过 unhost，保留我们的 brain。
+                        bool testMode = false;
+                        __try {
+                            void* app = *(void**)((uintptr_t)GetModuleHandleA(nullptr) + 0x1404B30);
+                            testMode = app && *(unsigned char*)((char*)app + 0x15C0) != 0;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                        if (!testMode) brain_unhost_char((void*)actor);
+                    }
+                }
+            }
+            // 2026-12-11：watch 命中 → 执行完这个动作后自动暂停（g_aiMode=3，且只冻该 actor）
+            if (g_watchKind != 0 && g_aiMode == 0) {
+                bool hit = false;
+                if (g_watchKind == 1) hit = aname[0] && !strcmp(aname, g_watchVal);
+                else if (g_watchKind == 2) hit = (int)type == g_watchType;
+                else if (g_watchKind == 3) hit = oname[0] && !strcmp(oname, g_watchVal);
+                if (hit) {
+                    g_aiMode = 0;
+                    g_aiModeActor = nullptr;
+                    // 2026-12-11：退出托管（恢复旧 brain），交回玩家控制；没保存过旧 brain 才退化为冻结。
+                    void* old = nullptr;
+                    for (int i = 0; i < g_savedBrainN; ++i)
+                        if (g_savedBrainChar[i] == actor) { old = g_savedBrain[i]; break; }
+                    char ex[320];
+                    _snprintf_s(ex, sizeof(ex), _TRUNCATE,
+                        "\"kind\":%d,\"val\":\"%s\",\"type\":%u,\"ability\":\"%s\",\"actor\":\"%p\",\"name\":\"%s\",\"exit\":%d",
+                        g_watchKind, g_watchVal, type, aname, actor, oname, old ? 1 : 0);
+                    dump_json("suspend", ex);
+                    logf("suspend: watch hit kind=%d val=%s ability=%s actor=%s", g_watchKind, g_watchVal, aname, oname);
+                    if (old) {
+                        void* actorv = (void*)actor;
+                        *(void**)((char*)actorv + 0x68) = old;
+                        logf("suspend: exited takeover (brain restored %p)", old);
+                        brain_refresh_ui(old, actorv);
+                    } else {
+                        g_aiMode = 3; g_aiModeActor = (void*)actor;
+                        logf("suspend: no saved brain -> freeze");
+                    }
+                    g_watchKind = 0;   // 触发一次即清
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    // 2026-12-11：执行层拦截（freeze/allowlist）——不调原函数 = 动作被丢弃（可用于「挂起等待指令」）。
+    // 关键：只冻「该 actor 自己的回合」（主动决策）；别人回合里触发的被动反应（如 ShadowstepDodge 闪避）放行。
+    if (g_aiMode != 0 && ta && !g_selfCall) {
+        __try {
+            void* actor0 = *(void**)((const char*)ta + 0x20);
+            if (!g_aiModeActor || g_aiModeActor == actor0) {
+                void* cur = (void*)rdp(self, off::TC_CurActor);
+                if (g_aiMode == 3) {
+                    if (cur == actor0) { logf("apply: freeze drop type=%u actor=%p", *(const uint32_t*)ta, actor0); return; }
+                    logf("apply: freeze pass passive actor=%p cur=%p", actor0, cur);
+                }
+                if (g_aiMode == 2) {
+                    const void* abil = *(const void* const*)((const char*)ta + 0x08);
+                    char anm[64] = {0};
+                    if (abil) { const void* def = rdp(abil, 0x28); if (def) read_string((const char*)def + 0x88, anm, sizeof(anm)); }
+                    if (cur == actor0 && strcmp(anm, g_aiModeSkill)) { logf("apply: allowlist drop '%s'", anm); return; }
+                }
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     if (g_applyOrig) g_applyOrig(self, ta);
+}
+
+// 2026-12-11：Brain::GetChoice 观测（RVA 0x13DA70）——rcx=Brain* this、rdx=&TurnAction(sret)。
+// 只读：先调原函数，再把决策结果（TurnAction 前 0x40 字节）与 Brain 身份写 dump 事件 aichoice。
+// Brain→角色：用单位 list 的 Character+0x68 == brain 匹配（读实际对象，不猜）。
+static void* g_brainChoiceOrig = nullptr;
+// 去重：GetChoice 每帧都被调（同一 Brain 同一结果），只记变化。8 槽环形。
+static const void* g_aiSeenBrain[8] = {};
+static unsigned char g_aiSeenTa[8][0x40] = {};
+static unsigned g_aiSeenW = 0;
+static void* brain_owner_of(const void* brain) {
+    if (!g_tc || !brain) return nullptr;
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    const void* list   = rdp(holder, off::Holder_List);
+    if (!list) return nullptr;
+    uint32_t count = rdv<uint32_t>(list, off::List_Count, 0);
+    const void* data = rdp(list, off::List_Data);
+    if (!data || count == 0 || count > 254) return nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        const void* ch = rdp(data, i * sizeof(void*));
+        if (ch && rdp(ch, 0x68) == brain) return (void*)ch;
+    }
+    return nullptr;
+}
+// 2026-12-11 14:0x：detour 必须返回被调函数的返回值——原函数返回 TurnAction*（rax），调用者会用它；
+// hook 是 void 时会返回 dump 逻辑的垃圾 rax（实测：rax=0 → 0x13D304 拷贝 TA 崩溃）。
+static void* __fastcall hook_brain_getchoice(void* brain, void* ta) {
+    void* ret = nullptr;
+    if (g_brainChoiceOrig) {
+        __try { ret = ((void*(__fastcall*)(void*, void*))g_brainChoiceOrig)(brain, ta); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logf("aichoice: orig fault"); return ret; }
+    }
+    if (!brain || !ta) return ret;
+    __try {
+        unsigned char raw[0x40] = {0};
+        if (!mc::read_bytes(ta, raw, sizeof(raw))) return ret;
+        // 去重：同一 Brain 的 TA 前 0x40 字节未变 → 不重复记（GetChoice 每帧被调）
+        for (int i = 0; i < 8; ++i)
+            if (g_aiSeenBrain[i] == brain && memcmp(g_aiSeenTa[i], raw, sizeof(raw)) == 0) return ret;
+        unsigned slot = g_aiSeenW++ % 8;
+        g_aiSeenBrain[slot] = brain;
+        memcpy(g_aiSeenTa[slot], raw, sizeof(raw));
+        unsigned int type = *(unsigned int*)raw;
+        const void* abil  = *(const void* const*)(raw + 0x08);
+        const void* actor = *(const void* const*)(raw + 0x20);
+        char aname[64] = {0};
+        if (abil) {
+            const void* def = rdp(abil, 0x28);
+            if (def) read_string((const char*)def + 0x88, aname, sizeof(aname));
+        }
+        const void* owner = brain_owner_of(brain);
+        char oname[64] = {0}; int team = -1;
+        if (owner) {
+            read_wstring((const char*)owner + off::Ch_DisplayName, oname, sizeof(oname));
+            if (!oname[0]) read_string((const char*)owner + off::Ch_NameKey, oname, sizeof(oname));
+            team = (int)rdv<short>(owner, off::Ch_Team, -1);
+        }
+        const void* b38 = rdp(brain, 0x38);
+        double w[8] = {0};
+        mc::read_bytes((const char*)brain + 0x50, w, sizeof(w));
+        char hex[2 * 0x40 + 1] = {0};
+        for (int i = 0; i < 0x40; ++i) _snprintf_s(hex + i * 2, 3, _TRUNCATE, "%02x", raw[i]);
+        char extra[1200];
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE,
+            "\"brain\":\"%p\",\"type\":%u,\"ability\":\"%s\",\"actor\":\"%p\",\"owner\":\"%s\",\"team\":%d,"
+            "\"b38\":\"%p\",\"w\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"raw\":\"%s\"",
+            brain, type, aname, actor, oname, team, b38,
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], hex);
+        dump_json("aichoice", extra);
+        // 2026-12-11：托管操控——dump 原决策后改写（下游拷贝的是改后的 ta）
+        if (g_aiMode != 0) {
+            void* owner2 = brain_owner_of(brain);
+            if (!g_aiModeActor || g_aiModeActor == owner2) {
+                unsigned int nt = 0;
+                if (g_aiMode == 1) nt = 3;
+                else if (g_aiMode == 3) nt = 1;
+                else if (g_aiMode == 2) {
+                    if (strcmp(aname, g_aiModeSkill)) nt = 3;
+                }
+                if (nt == 1 || nt == 3) {
+                    *(unsigned int*)ta = nt;   // 必改写 ta 本体（raw 只是本地副本，改了没用）
+                    *(void**)((char*)ta + 0x08) = nullptr;
+                    *(int*)((char*)ta + 0x10) = 0;
+                    *(int*)((char*)ta + 0x14) = 0;
+                    logf("aichoice: override mode=%d type->%u (was type=%u abil=%s owner=%s)",
+                         g_aiMode, nt, type, aname, oname);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("aichoice: read fault"); }
+    return ret;
+}
+
+// 2026-12-11：运行时换 brain（托管）——复刻 DebugBrainTakeover(0x919170) 的调用形状：
+//   attach_brain(std::string name, Entity*, const GonObject&)。Entity = Character+0x18；
+//   GonObject 用 DebugBrainTakeover 传的静态地址 0x13A1E60（RVA）。成功后写 Character+0x68 = 新 brain。
+static void* find_char_by_name(const char* name) {
+    if (!g_tc) return nullptr;
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    const void* list   = rdp(holder, off::Holder_List);
+    if (!list) return nullptr;
+    uint32_t count = rdv<uint32_t>(list, off::List_Count, 0);
+    const void* data = rdp(list, off::List_Data);
+    if (!data || count == 0 || count > 254) return nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        const void* ch = rdp(data, i * sizeof(void*));
+        if (!ch) continue;
+        char nm[64] = {0};
+        read_wstring((const char*)ch + off::Ch_DisplayName, nm, sizeof(nm));
+        if (!nm[0]) read_string((const char*)ch + off::Ch_NameKey, nm, sizeof(nm));
+        if (!strcmp(nm, name)) return (void*)ch;
+    }
+    return nullptr;
+}
+static void brain_set_ch(void* ch, const char* brain_name) {
+    if (!ch) { logf("brain_set: no character"); return; }
+    void* entity = (void*)rdp(ch, 0x18);
+    void* old_brain = (void*)rdp(ch, 0x68);
+    if (!entity || !old_brain) { logf("brain_set: entity=%p old_brain=%p", entity, old_brain); return; }
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base) { logf("brain_set: no base"); return; }
+    size_t L = strlen(brain_name);
+    if (L > 15) { logf("brain_set: name too long"); return; }
+    // MSVC std::string SSO 布局：+0x00 buf[16]，+0x10 size，+0x18 capacity
+    char sobj[32] = {0};
+    memcpy(sobj, brain_name, L);
+    *(size_t*)(sobj + 0x10) = L;
+    *(size_t*)(sobj + 0x18) = 15;
+    void* gon = (void*)(base + 0x13A1E60);   // DebugBrainTakeover 0x91917A lea 目标
+    void* nb = nullptr;
+    __try { nb = ((void*(__fastcall*)(void*, void*, void*))(base + 0x3EFCF0))(sobj, entity, gon); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("brain_set: attach_brain fault"); return; }
+    if (!nb) { logf("brain_set: attach_brain returned 0"); return; }
+    // 保存旧 brain（退出托管时恢复）
+    {
+        bool found = false;
+        for (int i = 0; i < g_savedBrainN; ++i)
+            if (g_savedBrainChar[i] == ch) { g_savedBrain[i] = old_brain; found = true; break; }
+        if (!found && g_savedBrainN < 16) {
+            g_savedBrainChar[g_savedBrainN] = ch; g_savedBrain[g_savedBrainN] = old_brain; ++g_savedBrainN;
+        }
+    }
+    logf("brain_set: char=%p entity=%p old=%p new=%p", ch, entity, old_brain, nb);
+    __try { *(void**)((char*)ch + 0x68) = nb; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("brain_set: write fault"); return; }
+    logf("brain_set: done (char+0x68 = %p)", nb);
+    {   // 2026-12-11：应用两级权重偏好（global + 该猫覆盖）——解决「重建 brain 丢权重」
+        char cn[64] = {0};
+        if (host_name_of(ch, cn, sizeof(cn))) weight_over_apply(ch, cn);
+    }
+}
+static void brain_set(const char* who, const char* brain_name) {
+    void* ch = nullptr;
+    if (who && who[0]) ch = find_char_by_name(who);
+    else ch = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!ch) { logf("brain_set: no character '%s'", (who && who[0]) ? who : "(cur)"); return; }
+    brain_set_ch(ch, brain_name);
+}
+// 2026-12-11：恢复 brain 后重建玩家技能面板——直接写 Character+0x68 不经过 0x13D230，
+// brain+0x3DC 仍为 0，PlayerBrain::RefreshButtons(0x7988B0) 会直接 return（面板不显示）。
+static void brain_refresh_ui(void* brain, void* ch) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !brain || !ch) return;
+    __try {
+        ((void(__fastcall*)(void*, void*))(base + 0x13D230))(brain, (char*)ch + 0xDF0);
+        ((void(__fastcall*)(void*, int))(base + 0x7988B0))(brain, 1);
+        logf("brain_refresh_ui: brain=%p char=%p ok", brain, ch);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("brain_refresh_ui: fault"); }
+}
+// 2026-12-11：退出托管——把角色的 brain 恢复成换之前的（PlayerBrain），交回玩家控制。
+static void brain_restore(const char* who) {
+    void* ch = (who && who[0]) ? find_char_by_name(who) : (void*)rdp(g_tc, off::TC_CurActor);
+    if (!ch) { logf("brain_restore: no char '%s'", (who && who[0]) ? who : "(cur)"); return; }
+    void* old = nullptr;
+    for (int i = 0; i < g_savedBrainN; ++i)
+        if (g_savedBrainChar[i] == ch) { old = g_savedBrain[i]; break; }
+    if (!old) { logf("brain_restore: no saved brain for char %p", ch); return; }
+    __try { *(void**)((char*)ch + 0x68) = old; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("brain_restore: write fault"); return; }
+    logf("brain_restore: char=%p -> %p (exit takeover)", ch, old);
+    saved_brain_remove(ch);
+    brain_refresh_ui(old, ch);
+}
+
+// 2026-12-11 15:5x：托管中的技能面板同步（带鱼需求：托管过程中即使连续托管，面板也一直显示和更新）。
+// 机制（tmp/20261211-command/ui-panel.md）：回合开始 0x10FD20 → 0x13D230 → jmp [vptr+0xE8]。
+// PlayerBrain 的槽是 begin_turn(0x795E10) 会置 brain+0x3DC=1，tick 再刷新；GenericBrain 的槽是空桩
+// 0x363A0 → +0x3DC 恒 0 → 面板停在旧内容（bug）。修法：hook 0x13D230，对托管 brain 用它被换下的
+// PlayerBrain（saved）调 0x795E10 + 0x7988B0，面板就显示当前行动者的技能。
+static void* g_13d230Orig = nullptr;
+static void* saved_brain_for_char(void* ch) {
+    for (int i = 0; i < g_savedBrainN; ++i)
+        if (g_savedBrainChar[i] == ch) return g_savedBrain[i];
+    return nullptr;
+}
+static void saved_brain_remove(void* ch) {
+    for (int i = 0; i < g_savedBrainN; ++i)
+        if (g_savedBrainChar[i] == ch) {
+            g_savedBrainChar[i] = g_savedBrainChar[g_savedBrainN - 1];
+            g_savedBrain[i] = g_savedBrain[g_savedBrainN - 1];
+            --g_savedBrainN;
+            return;
+        }
+}
+// 2026-12-12：测试模式判定（fuzz/stress：app+0x15C0==1）——UI 面板同步与托管撤销都用这个口径。
+static int app_test_mode() {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base) return 0;
+    void* app = nullptr;
+    __try { app = *(void**)((uintptr_t)base + 0x1404B30); } __except (EXCEPTION_EXECUTE_HANDLER) { app = nullptr; }
+    if (!app) return 0;
+    return *(volatile unsigned char*)((char*)app + 0x15C0) ? 1 : 0;
+}
+static void ui_show_panel_for(void* old, const char* tag) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !old) return;
+    // 2026-12-12：测试模式（fuzz/stress）下跳过 UI 面板——RefreshButtons(0x7988B0) 在同步模拟循环里
+    // 会空指针崩（CRASH rva=0xDB0A28, 22:35:43 实测）；fuzz 是 1 帧行动，没人看面板。
+    {
+        void* app = nullptr;
+        __try { app = *(void**)((uintptr_t)base + 0x1404B30); } __except (EXCEPTION_EXECUTE_HANDLER) { app = nullptr; }
+        if (app && *(volatile unsigned char*)((char*)app + 0x15C0)) return;
+    }
+    __try {
+        ((void(__fastcall*)(void*))(base + 0x795E10))(old);                       // begin_turn: 清 TA / +0x3DC=1
+        ((void(__fastcall*)(void*, unsigned char))(base + 0x7988B0))(old, 1);     // RefreshButtons → 显示面板
+        logf("ui_sync: show panel via old=%p (%s)", old, tag);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("ui_sync: fault (%s)", tag); }
+}
+// 2026-12-11 16:0x：回合结束前结束托管——写回 PlayerBrain，原生 end_turn 槽(0x795F20)会隐藏面板。
+// 这样每回合默认以非托管进回合（原生刷 UI），托管只覆盖本回合；下一回合按 __brain_auto__ 配置再托管。
+static void brain_unhost_char(void* ch) {
+    void* old = saved_brain_for_char(ch);
+    if (!old) return;
+    __try { *(void**)((char*)ch + 0x68) = old; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("unhost: write fault"); return; }
+    saved_brain_remove(ch);
+    logf("unhost: char=%p -> old=%p (endTurn, native hide)", ch, old);
+}
+static void ui_sync_turn(void* brain) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !brain) return;
+    void* vptr = (void*)rdp(brain, 0);
+    // 玩家脑（含 Debug/Mount 变体）原生 begin_turn 已经会刷面板，不碰
+    if (vptr == (void*)(base + 0xFBF2D8) || vptr == (void*)(base + 0xFBF1B0) || vptr == (void*)(base + 0xFBF088))
+        return;
+    void* ch = nullptr;
+    __try { ch = brain_owner_of(brain); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!ch) return;
+    void* old = saved_brain_for_char(ch);
+    if (!old || old == brain) return;
+    ui_show_panel_for(old, "turn");
+}
+// 2026-12-11 16:1x：托管状态机配置（带鱼：即时调整哪些猫托管、随时开始/结束托管）。
+// 模式 0=关 / 1=全队（team==1 自动托管）/ 2=名单（只托管名单里的名字）。
+static int g_hostMode = 0;
+static char g_hostNames[16][64] = {};
+static int g_hostNameN = 0;
+static void* g_autoHostChar = nullptr; // 本回合行动者
+static int g_autoPending = 0;          // 待托管
+static int host_name_in_list(const char* name) {
+    for (int i = 0; i < g_hostNameN; ++i)
+        if (!strcmp(g_hostNames[i], name)) return 1;
+    return 0;
+}
+static int host_name_of(void* ch, char* out, int cap) {
+    if (!ch || !out || cap <= 0) return 0;
+    out[0] = 0;
+    __try {
+        read_wstring((const char*)ch + off::Ch_DisplayName, out, cap);
+        if (!out[0]) read_string((const char*)ch + off::Ch_NameKey, out, cap);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
+    return out[0] ? 1 : 0;
+}
+static void poll_brain_auto() {
+    if (g_hostMode == 0 || !g_autoPending) return;
+    g_autoPending = 0;
+    void* ch = g_autoHostChar;
+    if (!ch) return;
+    int team = (int)rdv<short>(ch, off::Ch_Team, -1);
+    if (team != 1) { logf("brain_auto: skip non-player char=%p team=%d", ch, team); return; }   // 只托管我方
+    if (saved_brain_for_char(ch)) { logf("brain_auto: %p already hosted", ch); return; }
+    char nm[64] = {0};
+    if (!host_name_of(ch, nm, sizeof(nm)) || !host_name_in_list(nm)) { logf("brain_auto: %s not in list, skip", nm); return; }
+    logf("brain_auto: host %p (%s)", ch, nm);
+    brain_set_ch(ch, "GenericBrain");
+}
+// 供 overlay 面板用的快照（游戏线程每 15 帧更新，渲染线程只读）。
+struct HostSnap { char name[64]; int hp, mhp; int hosted; int inlist; };
+static HostSnap g_hostSnap[32] = {};
+static volatile int g_hostSnapN = 0;
+static void host_snapshot() {
+    int n = 0;
+    if (g_tc) {
+        __try {
+            const void* scene  = rdp(g_tc, off::TC_Scene);
+            const void* sub    = rdp(scene, off::Scene_Sub);
+            const void* holder = rdp(sub, off::Sub_Holder);
+            const void* list   = rdp(holder, off::Holder_List);
+            if (list) {
+                uint32_t count = rdv<uint32_t>(list, off::List_Count, 0);
+                const void* data = rdp(list, off::List_Data);
+                if (data && count > 0 && count <= 254) {
+                    for (uint32_t i = 0; i < count && n < 32; ++i) {
+                        void* ch = (void*)rdp(data, i * sizeof(void*));
+                        if (!ch) continue;
+                        int team = (int)rdv<short>(ch, off::Ch_Team, -1);
+                        if (team != 1) continue;
+                        HostSnap& s = g_hostSnap[n];
+                        if (!host_name_of(ch, s.name, sizeof(s.name))) continue;
+                        s.hp = rdv<int>(ch, off::Ch_HP, -1);
+                        s.mhp = rdv<int>(ch, off::Ch_MaxHP, -1);
+                        s.hosted = saved_brain_for_char(ch) ? 1 : 0;
+                        s.inlist = host_name_in_list(s.name) ? 1 : 0;
+                        ++n;
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { n = 0; }
+    }
+    g_hostSnapN = n;
+}
+// overlay 面板接口（渲染线程调用；写操作走 pending，由游戏线程执行）
+int host_ui_count() { return g_hostSnapN; }
+int host_ui_get(int i, char* name, int cap, int* hp, int* mhp, int* hosted, int* inlist) {
+    if (i < 0 || i >= g_hostSnapN || !name || cap <= 0) return 0;
+    strcpy_s(name, cap, g_hostSnap[i].name);
+    if (hp) *hp = g_hostSnap[i].hp;
+    if (mhp) *mhp = g_hostSnap[i].mhp;
+    if (hosted) *hosted = g_hostSnap[i].hosted;
+    if (inlist) *inlist = g_hostSnap[i].inlist;
+    return 1;
+}
+int host_ui_get_auto() { return g_hostMode; }
+void host_ui_set_auto(int on) { g_hostMode = on ? 1 : 0; logf("host_ui: auto=%d", g_hostMode); host_save_config(); }
+static char g_hostPendingName[64] = {};
+static int g_hostPendingToggle = 0;
+static int g_hostPendingOn = -1;
+void host_ui_toggle(int i) {
+    if (i < 0 || i >= g_hostSnapN) return;
+    strcpy_s(g_hostPendingName, g_hostSnap[i].name);
+    g_hostPendingToggle = 1;
+    g_hostPendingOn = -1;
+}
+void host_ui_set_hosted(const char* name, int on) {
+    if (!name || !name[0]) return;
+    strcpy_s(g_hostPendingName, name);
+    g_hostPendingToggle = 0;
+    g_hostPendingOn = on ? 1 : 0;
+}
+void host_ui_add_name(const char* name) {
+    if (!name || !name[0] || g_hostNameN >= 16 || host_name_in_list(name)) return;
+    strcpy_s(g_hostNames[g_hostNameN], name);
+    ++g_hostNameN;
+    logf("host_ui: add name %s", name);
+    host_save_config();
+}
+void host_ui_del_name(const char* name) {
+    for (int i = 0; i < g_hostNameN; ++i) {
+        if (!strcmp(g_hostNames[i], name)) {
+            for (int j = i; j + 1 < g_hostNameN; ++j) strcpy_s(g_hostNames[j], g_hostNames[j + 1]);
+            --g_hostNameN;
+            logf("host_ui: del name %s", name);
+            host_save_config();
+            return;
+        }
+    }
+}
+// 2026-12-11：名单勾选（面板唯一选项）——勾上 = 加名单 + 立即托管；取消 = 移名单 + 立即取消。
+void host_ui_toggle_name(const char* name) {
+    if (!name || !name[0]) return;
+    if (host_name_in_list(name)) {
+        host_ui_del_name(name);
+        host_ui_set_hosted(name, 0);
+    } else {
+        host_ui_add_name(name);
+        host_ui_set_hosted(name, 1);
+    }
+}
+// 2026-12-11：托管配置持久化 run\host_config.json（重启恢复）
+static void host_save_config() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\host_config.json"), "w") != 0 || !f) return;
+    fprintf(f, "{\"mode\":%d,\"names\":[", g_hostMode);
+    for (int i = 0; i < g_hostNameN; ++i) fprintf(f, "%s\"%s\"", i ? "," : "", g_hostNames[i]);
+    fprintf(f, "]}");
+    fclose(f);
+}
+static void host_load_config() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\host_config.json"), "r") != 0 || !f) return;
+    char buf[4096] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (!n) return;
+    const char* pm = strstr(buf, "\"mode\"");
+    if (pm) { int m = 0; if (sscanf_s(pm, "\"mode\":%d", &m) == 1) g_hostMode = m ? 1 : 0; }
+    const char* pn = strstr(buf, "\"names\"");
+    if (pn) {
+        g_hostNameN = 0;
+        const char* p = strchr(pn, '[');
+        if (p) {
+            ++p;
+            while (*p && *p != ']' && g_hostNameN < 16) {
+                while (*p && *p != '"' && *p != ']') ++p;
+                if (*p != '"') break;
+                ++p;
+                const char* s = p;
+                while (*p && *p != '"') ++p;
+                size_t len = (size_t)(p - s);
+                if (len > 0 && len < 64) { memcpy(g_hostNames[g_hostNameN], s, len); g_hostNames[g_hostNameN][len] = 0; ++g_hostNameN; }
+                if (*p == '"') ++p;
+            }
+        }
+    }
+    logf("host: config loaded mode=%d names=%d", g_hostMode, g_hostNameN);
+}
+static void poll_host_pending() {   // hook_frame（游戏线程）：执行面板/命令的托管请求
+    if (!g_hostPendingName[0]) return;
+    char nm[64];
+    strcpy_s(nm, g_hostPendingName);
+    g_hostPendingName[0] = 0;
+    int on = g_hostPendingOn;
+    int toggle = g_hostPendingToggle;
+    g_hostPendingToggle = 0;
+    g_hostPendingOn = -1;
+    void* ch = find_char_by_name(nm);
+    if (!ch) { logf("host_ui: no char %s", nm); return; }
+    if (toggle) {
+        if (saved_brain_for_char(ch)) {
+            if (app_test_mode()) logf("host_ui: toggle %s -> unhost deferred (test mode)", nm);
+            else { brain_unhost_char(ch); logf("host_ui: toggle %s -> unhost", nm); }
+        }
+        else { brain_set_ch(ch, "GenericBrain"); logf("host_ui: toggle %s -> host", nm); }
+    } else if (on >= 0) {
+        if (on) { if (!saved_brain_for_char(ch)) brain_set_ch(ch, "GenericBrain"); }
+        else if (app_test_mode()) {
+            // 2026-12-12 23:1x 带鱼：只在 fuzz/stress 测试下等下一轮撤，常规状态立即撤。
+            // 原因：测试模式下回合由同步模拟驱动，非当前行动者立即写回 brain 会让游戏状态不一致
+            // （23:13:29 逐一关托管 → ui_sync orig fault → CRASH rva=0x101）。常规战斗里立即撤是安全的。
+            logf("host_ui: set %s -> 0 (defer unhost to end_turn, test mode)", nm);
+            return;
+        } else {
+            brain_unhost_char(ch);
+        }
+        logf("host_ui: set %s -> %d", nm, on);
+    }
+}
+static void __fastcall hook_13d230(void* brain, int flags) {
+    if (g_13d230Orig) {
+        __try { ((void(__fastcall*)(void*, int))g_13d230Orig)(brain, flags); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logf("ui_sync: orig fault"); return; }
+    }
+    if (g_hostMode) {
+        void* ch = nullptr;
+        __try { ch = brain_owner_of(brain); } __except (EXCEPTION_EXECUTE_HANDLER) { ch = nullptr; }
+        if (ch && ch != g_autoHostChar) { g_autoHostChar = ch; g_autoPending = 1; logf("brain_auto: turn actor %p", ch); }
+    }
+    {   // 2026-12-11：阶段机——回合开始应用焦点 + 权重覆盖
+        void* ch2 = nullptr;
+        __try { ch2 = brain_owner_of(brain); } __except (EXCEPTION_EXECUTE_HANDLER) { ch2 = nullptr; }
+        if (ch2) { __try { stage_apply_at_turn(ch2); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    }
+    ui_sync_turn(brain);
+}
+// 2026-12-11：目标级评分偏置（hook 0x8C1D40，单受影响单位计分，返回 double）。
+// 逆向结论（getchoice-score.md）：rec+0=目标 Character*；double 是次键，加分只能「倾向」不能「必选」。
+struct FocusEntry { void* target; double bonus; };
+static FocusEntry g_focusMap[16] = {};
+static int g_focusMapN = 0;
+static void focus_map_clear() { g_focusMapN = 0; }
+static void focus_map_set(void* tgt, double bonus) {
+    if (!tgt) return;
+    for (int i = 0; i < g_focusMapN; ++i)
+        if (g_focusMap[i].target == tgt) { g_focusMap[i].bonus = bonus; return; }
+    if (g_focusMapN < 16) {
+        g_focusMap[g_focusMapN].target = tgt;
+        g_focusMap[g_focusMapN].bonus = bonus;
+        ++g_focusMapN;
+    }
+}
+// 2026-12-12：consoleObj 探测。静态结论：DebugConsole vtable = RVA 0x116B378；
+// 唯一创建点 0xA55E20（app 初始化），push 进 app 的 vector（候选 +0x98/+0x170/+0x368）。
+// 目标：拿到 consoleObj 后 dll 直调 ExecuteCommand(0xA37A90)，摆脱 keybd_event。
+static void* g_debugConsole = nullptr;
+static void* g_appFromSysReg = nullptr;
+// 2026-12-12：通过 0x98C920（系统对象注册）捕获 DebugConsole（vtable RVA 0x116B378）。
+// 0x98C920(rcx=App, rdx=obj)：app 初始化时注册 console；dll 注入晚于构造时抓不到，但任何后续
+// 系统注册调用都会把 App 指针（rcx=self）带给我们，可用来遍历 console 所在 vector。
+static void* g_sysRegOrig = nullptr;
+static void __fastcall hook_sys_register(void* self, void* obj, void* a3) {
+    if (self && !g_appFromSysReg) g_appFromSysReg = self;
+    if (obj) {
+        __try {
+            uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+            if ((uintptr_t)*(void**)obj == base + 0x116B378) {
+                if (!g_debugConsole) logf("consolept: CAPTURED console=%p", obj);
+                g_debugConsole = obj;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (g_sysRegOrig) ((void(__fastcall*)(void*, void*, void*))g_sysRegOrig)(self, obj, a3);
+}
+// 2026-12-12：兜底扫描——按 DebugConsole vtable 在堆里找 console 对象（一次性，约数秒）。
+// 2026-12-12：轮次收尾（0x37F6B0，第二轮入口调一次）——置 flag，命令泵里重发上一条 fuzz_test（官方重开一场）。
+static void* g_roundEndOrig = nullptr;
+static volatile int g_testRoundDone = 0;
+static volatile int g_restartDelay = 0;
+static char g_lastFuzz[260] = {0};
+static void* g_loadAct = nullptr;
+static void* g_loadCtx = nullptr;
+static char g_loadLevel[260] = {0};
+static volatile int g_reloadArmed = 0;
+static volatile int g_reloadPending = 0;
+
+// 2026-12-12：后台扫描 console（避免首次 __exec__ 在游戏线程卡 ~10 秒）。
+static void* scan_for_console();
+static volatile int g_scanRunning = 0;
+static DWORD WINAPI scan_console_thread(LPVOID) {
+    logf("consolept: bg scan start");
+    void* c = scan_for_console();
+    if (c) { g_debugConsole = c; logf("consolept: bg scan found %p", c); }
+    else logf("consolept: bg scan failed");
+    g_scanRunning = 0;
+    return 0;
+}
+
+static void* scan_for_console() {
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    uintptr_t want = base + 0x116B378;
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t addr = 0;
+    void* found = nullptr;
+    while (VirtualQuery((void*)addr, &mbi, sizeof(mbi))) {
+        uintptr_t b = (uintptr_t)mbi.BaseAddress;
+        size_t sz = mbi.RegionSize;
+        if (!sz) break;
+        addr = b + sz;
+        if (mbi.State != MEM_COMMIT || mbi.Type == MEM_IMAGE) continue;
+        DWORD prot = mbi.Protect & 0xFF;
+        if (prot != PAGE_READWRITE && prot != PAGE_EXECUTE_READWRITE) continue;
+        __try {
+            uint8_t* p = (uint8_t*)b;
+            for (size_t off = 0; off + 8 <= sz; off += 8) {
+                if (*(uintptr_t*)(p + off) == want) {
+                    void* cand = (void*)(p + off);
+                    __try {
+                        void* vb = *(void**)((char*)cand + 0xA8);
+                        void* ve = *(void**)((char*)cand + 0xB0);
+                        ptrdiff_t nb = (char*)ve - (char*)vb;
+                        if (vb && ve && ve > vb && nb > 0 && nb < 0x8000 && nb % 0x78 == 0) {
+                            found = cand; break;
+                        }
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (found) break;
+    }
+    return found;
+}
+
+// 2026-12-12：hook ExecuteCommand(0xA37A90) 观察实际进入的命令行（也用于验证 __exec__ 通道）。
+static void* g_execCmdOrig = nullptr;
+static void __fastcall hook_exec_cmd(void* con, void* line, void* a3) {
+    __try {
+        size_t len = *(size_t*)((char*)line + 0x10);
+        const char* s = (len > 15) ? *(const char**)((char*)line) : (const char*)line;
+        logf("execcmd: con=%p len=%llu '%s'", con, (unsigned long long)len, s ? s : "(null)");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("execcmd: read fault"); }
+    if (g_execCmdOrig) ((void(__fastcall*)(void*, void*, void*))g_execCmdOrig)(con, line, a3);
+}
+
+// 2026-12-12：用捕获的 console 直调 ExecuteCommand(0xA37A90)——不按键、不抢前台。
+// C2712：__try 函数内不能有 std::string 局部，拆成「构造」+「受保护调用」两个函数。
+static void call_exec_guarded(void* con, void* line) {
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    __try {
+        ((void(__fastcall*)(void*, void*))(base + 0xA37A90))(con, line);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("exec: fault"); }
+}
+static void exec_console_line(const char* s) {
+    if (!g_debugConsole) {
+        if (!g_scanRunning) { g_scanRunning = 1; CreateThread(nullptr, 0, scan_console_thread, nullptr, 0, nullptr); }
+        for (int i = 0; i < 40 && !g_debugConsole; ++i) Sleep(50);   // 最多等 2 秒
+        if (!g_debugConsole) { logf("exec: console not ready '%s'", s); return; }
+    }
+    if (!g_debugConsole) { logf("exec: no console"); return; }
+    if (strncmp(s, "fuzz_test", 9) == 0) { strcpy_s(g_lastFuzz, s); g_testRoundDone = 0; }
+    std::string line(s);
+    call_exec_guarded(g_debugConsole, &line);
+    logf("exec: sent '%s'", s);
+}
+
+static void console_probe() {
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    __try {
+        logf("consolept: captured=%p appFromSysReg=%p", g_debugConsole, g_appFromSysReg);
+        if (g_debugConsole) { logf("consolept: use captured %p", g_debugConsole); return; }
+        if (g_appFromSysReg) {
+            void* app = g_appFromSysReg;
+            int count = *(int*)((char*)app + 0x94);
+            void** items = *(void***)((char*)app + 0x98);
+            logf("consolept: app=%p vec count=%d items=%p", app, count, items);
+        }
+        DWORD t0 = GetTickCount();
+        void* c = scan_for_console();
+        logf("consolept: scan found=%p in %lu ms", c, (unsigned long)(GetTickCount() - t0));
+        if (c) g_debugConsole = c;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("consolept: fault"); }
+}
+
+static void* g_focusTarget = nullptr;   // 单焦点兼容（__focus_ptr__）
+static double g_focusBonus = 0.0;
+static int g_focusLogN = 0;
+
+// 2026-12-12：fuzz/stress 测试模式收尾崩溃修复。
+// 崩溃：0x3728F0 遍历 [this+0xE0]..[this+0xE8] 的同步队列，元素 0x10 字节 (Unit*, param)，
+//      unit==NULL 时未判空 → NULL+0x88 AV（真机：0xC0000005 rva=0x372953 av_addr=0x88）。
+// 修法：入口把空 unit 原地替换成零缓冲 dummy（dummy+0x88 读 0 → 原函数走 test rdx,rdx / je 跳过）。
+static void* g_testSweepOrig = nullptr;
+static int g_sweepLogN = 0;
+static char g_sweepDummy[0x1000] = {};
+static void __fastcall hook_test_sweep(void* self, void* a2) {
+    if (self) {
+        __try {
+            char* b = *(char**)((char*)self + 0xE0);
+            char* e = *(char**)((char*)self + 0xE8);
+            if (b && e && b < e) {
+                size_t n = (size_t)(e - b);
+                if (n % 0x10 == 0 && n <= 0x10000) {
+                    int fixed = 0;
+                    for (char* r = b; r < e; r += 0x10) {
+                        if (!*(void**)r) { *(void**)r = g_sweepDummy; ++fixed; }
+                    }
+                    if (fixed && g_sweepLogN < 8) { logf("testsweep: fixed %d null units", fixed); g_sweepLogN++; }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (g_sweepLogN < 8) { logf("testsweep: guard fault"); g_sweepLogN++; }
+        }
+    }
+    if (g_testSweepOrig) {
+        __try { ((void(__fastcall*)(void*, void*))g_testSweepOrig)(self, a2); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { if (g_sweepLogN < 8) { logf("testsweep: orig fault"); g_sweepLogN++; } }
+    }
+}
+// 2026-12-12：fuzz 轮次限制实验（已撤，勿再启用）。
+// 曾 hook 0x37DEB0 在第二轮直接 ret，真机结果：外层继续执行到无效状态（0x98CAA0 引用计数悬空 /
+// 0x37DCA8），挡后 0.1s 必崩。保持注释以记教训。
+// 2026-12-12：GetChoice 外层（0x13D3D0）入口——确认 fuzz 下我方 brain 类型 + 就地换脑（解决抢跑）。
+// ai-recon：GetChoice 每帧轮询，dll 托管是「begin_turn 记 pending → 渲染帧才换」，旧 brain 早已算好 → 抢跑。
+// 这里在 GetChoice 入口（team==1 且 brain 不是我们设的）就地 brain_set_ch，缓存 char→brain 防每帧重复 attach。
+static void* g_gcOuterOrig = nullptr;
+static int g_gcOuterLogN = 0;
+static void* g_gcOuterChar[64] = {};
+static void* g_gcOuterBrain[64] = {};
+static int g_gcSwapCount[64] = {};
+static int g_gcOuterN = 0;
+static void* __fastcall hook_getchoice_outer(void* brain, void* ta) {
+    if (g_hostMode && brain) {
+        void* ch = nullptr;
+        __try { ch = brain_owner_of(brain); } __except (EXCEPTION_EXECUTE_HANDLER) { ch = nullptr; }
+        if (ch) {
+            int team = -1;
+            __try { team = (int)rdv<short>(ch, off::Ch_Team, -1); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            if (team == 1) {
+                // 2026-12-12：只给「托管名单里的真玩家猫」换脑——召唤物（乌鸦/跳蚤）换脑后 unhost 会恢复出
+                // 空函数指针（CRASH rva=0），且它们每帧 GetChoice 会造成无限换脑卡死。名单外的单位不碰。
+                char nm[64] = {0};
+                __try { host_name_of(ch, nm, sizeof(nm)); } __except (EXCEPTION_EXECUTE_HANDLER) { nm[0] = 0; }
+                if (nm[0] && host_name_in_list(nm)) {
+                    if (g_gcOuterLogN < 8) {
+                        logf("gc2: brain=%p vt=%p owner=%p name=%s", brain, ((void**)brain) ? *(void**)brain : nullptr, ch, nm);
+                        g_gcOuterLogN++;
+                    }
+                    void* cur = nullptr;
+                    __try { cur = (void*)rdp(ch, 0x68); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    int idx = -1;
+                    for (int i = 0; i < g_gcOuterN; ++i) if (g_gcOuterChar[i] == ch) { idx = i; break; }
+                    if (idx < 0 && g_gcOuterN < 64) { idx = g_gcOuterN++; g_gcOuterChar[idx] = ch; g_gcSwapCount[idx] = 0; }
+                    bool ours = (idx >= 0 && g_gcOuterBrain[idx] == cur);
+                    if (!ours && cur && idx >= 0 && g_gcSwapCount[idx] < 3) {
+                        brain_set_ch(ch, "GenericBrain");
+                        void* nb = nullptr;
+                        __try { nb = (void*)rdp(ch, 0x68); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                        g_gcOuterBrain[idx] = nb;
+                        ++g_gcSwapCount[idx];
+                        if (g_gcOuterLogN < 16) { logf("gc2: swapped %s %p -> %p (n=%d)", nm, cur, nb, g_gcSwapCount[idx]); g_gcOuterLogN++; }
+                    } else if (!ours && cur && idx >= 0 && g_gcSwapCount[idx] == 3) {
+                        ++g_gcSwapCount[idx];
+                        if (g_gcOuterLogN < 20) { logf("gc2: give up on %s (redrawn brain)", nm); g_gcOuterLogN++; }
+                    }
+                }
+            }
+        }
+    }
+    if (g_gcOuterOrig) return ((void*(__fastcall*)(void*, void*))g_gcOuterOrig)(brain, ta);
+    return nullptr;
+}
+// 2026-12-12：轮次收尾（0x37F6B0）——置 reload flag，命令泵里调 0x8B7450 重新加载（不是重发 fuzz_test）。
+static void __fastcall hook_round_end(void* self, void* a2) {
+    if (g_lastFuzz[0]) {
+        int round = -1;
+        int mode = -99;
+        __try { round = *(int*)((char*)self + 0x70); mode = *(int*)((char*)self + 0x74); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (g_testRoundDone < 8) { logf("roundend: fuzz round done n=%d mode=%d, reload pending", round, mode); }
+        holder_stat("roundend");
+        {
+            char rbuf[320];
+            _snprintf_s(rbuf, sizeof(rbuf), _TRUNCATE, "\"round\":%d,\"fuzz\":\"%s\"", round, g_lastFuzz);
+            dump_json("fuzzround", rbuf);
+        }
+        g_testRoundDone = 1;
+        g_restartDelay = 0;
+        // 2026-12-12 观测期：暂不重载，先数 0x36F760 每轮调用次数（loop-recon §7.5 决策树）
+        // g_reloadPending = 1;
+    }
+    if (g_roundEndOrig) {
+        __try { ((void(__fastcall*)(void*, void*))g_roundEndOrig)(self, a2); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logf("roundend: orig fault"); }
+    }
+}
+// 2026-12-12：每轮重载（loop-recon §6）。0x387900 每轮被 0x37DEB0 调，参数 (rcx=activity, rdx=ctx, r8=&levelStr)
+// 正是 0x8B7450 所需；0x8B7450 内部才调 0x36F760 加载+跑。重发 fuzz_test 只走 0x37D4E0 setup、不经过加载器，
+// 所以第二轮起我方单位空。修法：hook 0x387900 保存参数，轮次收尾后由命令泵调 0x8B7450 重新加载。
+// 2026-12-12：每轮重载（已确认多余，2026-12-12 21:50 观测：游戏自己的轮次循环每轮都调 0x36F760 装场，
+// 带玩家队伍；我们的重载叠出双倍单位）。保留代码以备将来，但不再安装 hook、不再调用。
+static void* g_387900Orig = nullptr;
+static void __fastcall hook_387900(void* act, void* ctx, void* levelStr, void* a4) {
+    if (levelStr) {
+        __try {
+            size_t len = *(size_t*)((char*)levelStr + 0x10);
+            const char* s = (len > 15) ? *(const char**)(levelStr) : (const char*)levelStr;
+            if (s && len < 200) { strncpy_s(g_loadLevel, s, _TRUNCATE); g_loadAct = act; g_loadCtx = ctx; g_reloadArmed = 1; }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (g_387900Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_387900Orig)(act, ctx, levelStr, a4);
+}
+static void call_8b7450_guarded(void* act, void* ctx, void* level) {
+    uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    __try { ((void*(__fastcall*)(void*, void*, void*))(base + 0x8B7450))(act, ctx, level); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("reload: 0x8B7450 fault"); }
+}
+// 2026-12-12 观测：0x36F760 装场的名单来源。0x36F760 内调 0x378BB0 取系统对象（单例），
+// 名单在 [obj+0x668..0x670]（vector<string>，元素 0x20）。用户假设：每局继承上一局状态，死猫不再进入 → 递减。
+static void* g_sysObj = nullptr;
+static void* g_378bb0Orig = nullptr;
+static int g_378bb0LogN = 0;
+static int roster_count_of(void* sys) {
+    if (!sys) return -1;
+    void* b = nullptr; void* e = nullptr;
+    __try { b = *(void**)((char*)sys + 0x668); e = *(void**)((char*)sys + 0x670); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+    if (!b || !e || (char*)e <= (char*)b) return 0;
+    return (int)((char*)e - (char*)b) / 0x20;
+}
+static void* __fastcall hook_378bb0(void* a1, void* a2) {
+    void* ret = nullptr;
+    if (g_378bb0Orig) ret = ((void*(__fastcall*)(void*, void*))g_378bb0Orig)(a1, a2);
+    if (ret) {
+        g_sysObj = ret;
+        if (g_378bb0LogN < 40) { logf("observe378: ret=%p roster=%d", ret, roster_count_of(ret)); g_378bb0LogN++; }
+    }
+    return ret;
+}
+// 2026-12-12：holder 快照/恢复（统一初始化）。holder+0x1F90 = 24B 引用计数数组对象
+// {refcount@0, cap@8, count@0xC, data@0x10}，元素 Character*。首轮快照整个 list，之后每轮装场前恢复，
+// 让 fuzz 每轮回到「进战斗那一刻」的单位集合（配合 0x37C830 不销毁，快照指针仍有效）。
+static void* g_holderArr = nullptr;
+static void* g_listSnapChars[128] = {};
+static int g_listSnapN = 0;
+static int g_listRestoreN = 0;
+static void* holder_arr_obj() {
+    if (!g_tc) return nullptr;
+    const void* scene  = rdp(g_tc, off::TC_Scene);
+    const void* sub    = rdp(scene, off::Scene_Sub);
+    const void* holder = rdp(sub, off::Sub_Holder);
+    if (!holder) return nullptr;
+    return (void*)rdp(holder, 0x1F90);
+}
+static void take_holder_snapshot() {
+    void* arr = holder_arr_obj();
+    if (!arr) return;
+    void* data = nullptr; int count = 0;
+    __try { data = *(void**)((char*)arr + 0x10); count = *(int*)((char*)arr + 0xC); } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (!data || count <= 0 || count > 128) return;
+    g_holderArr = arr;
+    g_listSnapN = count;
+    for (int i = 0; i < count; ++i) g_listSnapChars[i] = ((void**)data)[i];
+    logf("holder: snapshot n=%d arr=%p", count, arr);
+}
+static void restore_holder_snapshot() {
+    if (!g_holderArr || g_listSnapN <= 0) return;
+    if (g_listRestoreN >= 8) return;   // 限日志
+    void** data = nullptr; int cap = 0, count = 0;
+    __try {
+        data = *(void***)((char*)g_holderArr + 0x10);
+        cap = *(int*)((char*)g_holderArr + 8);
+        count = *(int*)((char*)g_holderArr + 0xC);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (g_listRestoreN < 4) {
+        char hex[2 * 0x20 + 1] = {0};
+        __try { for (int i = 0; i < 0x20; ++i) _snprintf_s(hex + i * 2, 3, _TRUNCATE, "%02x", ((unsigned char*)g_holderArr)[i]); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        logf("holder: arr=%s", hex);
+    }
+    if (!data || cap < g_listSnapN) { if (g_listRestoreN++ < 8) logf("holder: restore skip (cap=%d count=%d need=%d)", cap, count, g_listSnapN); return; }
+    for (int i = 0; i < g_listSnapN; ++i) data[i] = g_listSnapChars[i];
+    *(int*)((char*)g_holderArr + 0xC) = g_listSnapN;
+    if (g_listRestoreN++ < 8) logf("holder: restore n=%d (was %d)", g_listSnapN, count);
+}
+
+// 2026-12-13 00:3x：装场队列观测（回答 holder-breakthrough 的三个未闭合项，只读）。
+// ① 0x3D3C60（场景数据包反序列化 → 填 sys+0x5E0/0x610 队列）在 fuzz 每轮被调几次；
+// ② 0x371D30（队列消费者 → 工厂造猫）每轮被调几次；
+// ③ 数据包里的 0x18 记录长什么样（catid/HP/mode 候选）。
+static void* g_3d3c60Orig = nullptr;
+static int g_fillN = 0;
+static void __fastcall hook_3d3c60(void* a1, void* a2, void* a3, void* a4) {
+    ++g_fillN;
+    if (g_fillN <= 16) {
+        int cnt = -1;
+        void* data = nullptr;
+        __try {
+            cnt = *(int*)((char*)a1 + 0x5DC);
+            data = *(void**)((char*)a1 + 0x5E0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        char hex[256] = {0};
+        if (data && cnt > 0 && cnt < 16) {
+            __try {
+                for (int i = 0; i < cnt && i < 4; ++i) {
+                    unsigned long long* r = (unsigned long long*)((char*)data + i * 0x18);
+                    char one[80];
+                    _snprintf_s(one, sizeof(one), _TRUNCATE, "[%d]%llx/%llx/%llx ", i, r[0], r[1], r[2]);
+                    strcat_s(hex, sizeof(hex), one);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        logf("fill3d: #%d mgr=%p count=%d %s", g_fillN, a1, cnt, hex);
+    }
+    if (g_3d3c60Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_3d3c60Orig)(a1, a2, a3, a4);
+}
+// 2026-12-13 00:4x：0x371090（装场单位创建，调工厂 0x37A870）——它遍历 [cmd+0x38]→+0xA8 的 vector（元素 0x28），
+// 这才是「每轮装场读的单位配置表」。dump 每轮元素数/内容，看掉猫时是否减少。
+// 2026-12-13 01:0x：真正的「队伍名单」= sys+0x644(count) / sys+0x648(data, 8 字节 id)，
+// 0x371090 在 0x371AAB 遍历它（sys = 0x378BB0(cmd)，0x3715A8 处 rcx=r12=cmd）。
+static void* sys_of_cmd(void* cmd) {
+    uintptr_t base = (uintptr_t)(hc_game_base());
+    if (!base || !cmd) return nullptr;
+    void* sys = nullptr;
+    __try { sys = ((void*(__fastcall*)(void*))(base + 0x378BB0))(cmd); } __except (EXCEPTION_EXECUTE_HANDLER) { sys = nullptr; }
+    return sys;
+}
+static void dump_roster_ids(const char* tag, void* cmd) {
+    void* sys = sys_of_cmd(cmd);
+    if (!sys) { logf("%s: no sys", tag); return; }
+    uintptr_t base = (uintptr_t)(hc_game_base());
+    // 2026-12-13：注册对象列表 = sys+0x5BC(count)/0x5C0(data, 8 字节 id)；
+    // 对象 +0x7AC 非 0 → 0x371846 整只跳过（agent-2 静态结论）。
+    int cnt = -1;
+    unsigned long long* data = nullptr;
+    __try {
+        cnt = *(int*)((char*)sys + 0x5BC);
+        data = *(unsigned long long**)((char*)sys + 0x5C0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    char buf[1400] = {0};
+    if (base && data && cnt > 0 && cnt < 64) {
+        for (int i = 0; i < cnt && i < 12; ++i) {
+            unsigned long long id = data[i];
+            void* obj = nullptr;
+            void* tbl = nullptr;
+            __try { tbl = *(void**)((char*)sys + 0x598); } __except (EXCEPTION_EXECUTE_HANDLER) { tbl = nullptr; }
+            __try { obj = ((void*(__fastcall*)(void*, unsigned long long))(base + 0xDC110))(tbl, id); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { obj = nullptr; }
+            int f7ac = -1, f7b0 = -1;
+            if (obj) {
+                __try {
+                    f7ac = (int)*(unsigned char*)((char*)obj + 0x7AC);
+                    f7b0 = *(int*)((char*)obj + 0x7B0);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+            char one[64];
+            _snprintf_s(one, sizeof(one), _TRUNCATE, "%llx(7ac%d,7b0%d) ", id, f7ac, f7b0);
+            strcat_s(buf, sizeof(buf), one);
+        }
+    }
+    logf("%s: sys=%p cnt=%d [%s]", tag, sys, cnt, buf);
+}
+
+// 2026-12-13 01:0x：每轮满编实验——装场入口把注册对象的 +0x7AC 清 0（0x371846 读它，非 0 就整只跳过）。
+// 用游戏自己的 0xDC110 取对象、0x371090 自己的工厂造猫，不是伪造对象。
+static int g_resetUnits = 1;   // 2026-12-13：默认开（测试模式下每轮清 7AC+7B0 配额）；__reset_units__ 可关
+static int g_resetInj = 1;     // 2026-12-13：默认开（测试模式下每轮清伤残 +0x728）；__cat_reset_inj__ 可关
+
+// 2026-12-13：只在测试模式（fuzz/stress，app+0x15C0==1）下清状态，正常游戏不受影响。
+static bool cmd_test_mode(void* cmd) {
+    void* ctx = nullptr;
+    void* app = nullptr;
+    __try {
+        ctx = *(void**)((char*)cmd + 0x18);
+        app = ctx ? *(void**)((char*)ctx + 8) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!app) return false;
+    __try { return *(int*)((char*)app + 0x15C0) == 1; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static int clear_unit_flags(void* cmd) {
+    void* sys = sys_of_cmd(cmd);
+    uintptr_t base = (uintptr_t)(hc_game_base());
+    if (!sys || !base) return 0;
+    int cnt = 0;
+    unsigned long long* data = nullptr;
+    void* tbl = nullptr;
+    __try {
+        cnt = *(int*)((char*)sys + 0x5BC);
+        data = *(unsigned long long**)((char*)sys + 0x5C0);
+        tbl = *(void**)((char*)sys + 0x598);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    if (!data) return 0;
+    int cleared = 0;
+    for (int i = 0; i < cnt && i < 64; ++i) {
+        void* obj = nullptr;
+        __try { obj = ((void*(__fastcall*)(void*, unsigned long long))(base + 0xDC110))(tbl, data[i]); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { obj = nullptr; }
+        if (obj) {
+            __try {
+                if (*(unsigned char*)((char*)obj + 0x7AC)) {
+                    *(unsigned char*)((char*)obj + 0x7AC) = 0;
+                    ++cleared;
+                }
+                // 2026-12-13：+0x7B0 是每轮递减的「可造次数」配额（0x371AF5 读它，<=0 只递减不造）。
+                // 只清 7AC 不够——配额耗尽照样不造（真机：掉到 1 只时 7b0=0）。
+                if (*(int*)((char*)obj + 0x7B0) < 100) {
+                    *(int*)((char*)obj + 0x7B0) = 999;
+                    ++cleared;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+    return cleared;
+}
+
+// 2026-12-13 01:2x：猫的持久状态（CatData base/growth/inj/stats）——带鱼观察「倒地→伤残→属性永久降」。
+// 伤残字段 = CatData+0x728（7×i32），与掉猫标记 +0x7AC 在同一对象（sys+0x598 表的 4 个 id）。
+static int cat_state_walk(void* sys, int do_reset_inj, int verbose) {
+    uintptr_t base = (uintptr_t)(hc_game_base());
+    if (!sys || !base) return 0;
+    int cnt = 0;
+    unsigned long long* data = nullptr;
+    void* tbl = nullptr;
+    __try {
+        cnt = *(int*)((char*)sys + 0x5BC);
+        data = *(unsigned long long**)((char*)sys + 0x5C0);
+        tbl = *(void**)((char*)sys + 0x598);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    if (!data) return 0;
+    int nDone = 0;
+    for (int i = 0; i < cnt && i < 16; ++i) {
+        void* obj = nullptr;
+        __try { obj = ((void*(__fastcall*)(void*, unsigned long long))(base + 0xDC110))(tbl, data[i]); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { obj = nullptr; }
+        if (!obj) continue;
+        mc::CatInfo ci;
+        __try { mc::read_cat(obj, ci); } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        char inj[96] = {0}, bs[96] = {0}, st[96] = {0};
+        for (int j = 0; j < 7; ++j) {
+            char one[16];
+            _snprintf_s(one, sizeof(one), _TRUNCATE, "%s%d", j ? "," : "", ci.inj[j]);
+            strcat_s(inj, sizeof(inj), one);
+            _snprintf_s(one, sizeof(one), _TRUNCATE, "%s%d", j ? "," : "", ci.base[j]);
+            strcat_s(bs, sizeof(bs), one);
+            _snprintf_s(one, sizeof(one), _TRUNCATE, "%s%d", j ? "," : "", ci.stats[j]);
+            strcat_s(st, sizeof(st), one);
+        }
+        if (do_reset_inj) {
+            __try {
+                for (int j = 0; j < 7; ++j) *(int*)((char*)obj + 0x728 + j * 4) = 0;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        int f7ac = 0, f7b0 = 0;
+        __try {
+            f7ac = (int)*(unsigned char*)((char*)obj + 0x7AC);
+            f7b0 = *(int*)((char*)obj + 0x7B0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (verbose) {
+            logf("cat_state%s: id=%llx name=%s 7ac=%d 7b0=%d lvl=%d base=[%s] inj=[%s] stats=[%s]",
+                 do_reset_inj ? "_reset" : "", data[i], ci.name, f7ac, f7b0, ci.level, bs, inj, st);
+        }
+        ++nDone;
+    }
+    return nDone;
+}
+
+static void* g_371090Orig = nullptr;
+static int g_unitsN = 0;
+static void __fastcall hook_371090(void* a1, void* a2, void* a3, void* a4) {
+    int n = ++g_unitsN;
+    // 2026-12-13：不做 app+0x15C0 测试模式门控（fuzz 跑起来后该值不是稳定 1，导致清理没执行）。
+    // 这个 dll 只在测试台启动时注入，开关默认开、命令可关即可。
+    if (g_resetUnits || g_resetInj) {
+        void* sys = sys_of_cmd(a1);
+        if (g_resetInj) cat_state_walk(sys, 1, 0);   // 静默清伤残（+0x728）
+        if (g_resetUnits) {
+            int c = clear_unit_flags(a1);           // 清 7AC + 7B0 配额
+            if (c) {
+                dump_roster_ids("roster_reset", a1);   // 只在真清到东西时打
+                logf("reset_units: cleared %d (round %d)", c, n);
+            }
+        }
+    } else if (n <= 10) {
+        dump_roster_ids("roster_in", a1);
+    }
+    if (n <= 20) {
+        void* obj = nullptr;
+        char* b = nullptr;
+        char* e = nullptr;
+        __try {
+            obj = *(void**)((char*)a1 + 0x38);
+            if (obj) {
+                b = *(char**)((char*)obj + 0xA8);
+                e = *(char**)((char*)obj + 0xB0);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        int cnt = (b && e && e > b) ? (int)((e - b) / 0x28) : -1;
+        char hex[512] = {0};
+        char hx[1024] = {0};
+        if (b && cnt > 0 && cnt < 64) {
+            for (int i = 0; i < cnt && i < 8; ++i) {
+                char* el = b + i * 0x28;
+                int w4 = -1, b8 = -1, b9 = -1;
+                __try {
+                    w4 = (int)*(unsigned short*)(el + 4);
+                    b8 = (int)*(unsigned char*)(el + 8);
+                    b9 = (int)*(unsigned char*)(el + 9);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                char one[64];
+                _snprintf_s(one, sizeof(one), _TRUNCATE, "[%d w4=%d b8=%d b9=%d]", i, w4, b8, b9);
+                strcat_s(hex, sizeof(hex), one);
+            }
+            // 2026-12-13：前 4 个元素的完整 0x28 hex（找类型 id/名字字段/玩家标记）
+            for (int i = 0; i < 4 && i < cnt; ++i) {
+                char* el = b + i * 0x28;
+                __try {
+                    for (int j = 0; j < 0x28; ++j) {
+                        char two[4];
+                        _snprintf_s(two, sizeof(two), _TRUNCATE, "%02x", (unsigned char)el[j]);
+                        strcat_s(hx, sizeof(hx), two);
+                    }
+                    strcat_s(hx, sizeof(hx), " | ");
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+        }
+        logf("units371090: #%d cmd=%p obj=%p cnt=%d %s", n, a1, obj, cnt, hex);
+        if (hx[0]) logf("units371090: #%d elhex=%s", n, hx);
+        // 2026-12-13：全部元素概要 w0/w2/type + +0x8 的 8 字节（找名字字段 = 玩家猫）
+        if (b && cnt > 0 && cnt < 64) {
+            char all[3072] = {0};
+            for (int i = 0; i < cnt && i < 40; ++i) {
+                char* el = b + i * 0x28;
+                int w0 = 0, w2 = 0, w4 = 0;
+                long long ref = 0;
+                __try {
+                    w0 = (int)*(unsigned short*)el;
+                    w2 = (int)*(unsigned short*)(el + 2);
+                    w4 = (int)*(unsigned short*)(el + 4);
+                    ref = *(long long*)(el + 8);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                char nm[64] = {0};
+                if (ref) {
+                    __try { read_wstring((const char*)(intptr_t)ref + off::Ch_DisplayName, nm, sizeof(nm)); }
+                    __except (EXCEPTION_EXECUTE_HANDLER) { nm[0] = 0; }
+                }
+                char one[128];
+                _snprintf_s(one, sizeof(one), _TRUNCATE, "%d(%d,%d,t%d,ref%llx,%s) ", i, w0, w2, w4, (unsigned long long)ref, nm);
+                strcat_s(all, sizeof(all), one);
+            }
+            logf("units371090: #%d all=%s", n, all);
+        }
+    }
+    if (g_371090Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_371090Orig)(a1, a2, a3, a4);
+    if (n <= 20) { dump_roster_ids("roster_out", a1); holder_stat("after371090"); }
+}
+
+// 2026-12-13 01:0x：工厂 0x37A870 内部查询 0x98AAD0 —— 返回 null 就跳过创建（0x37A8BF je 0x37A8DE）。
+// 记录每次调用的参数与返回值，找出「死猫那次」ret=null 的参数特征。
+static void* g_98aad0Orig = nullptr;
+static int g_q98N = 0;
+static void* __fastcall hook_98aad0(void* a1, void* a2, void* a3, void* a4) {
+    void* ret = nullptr;
+    if (g_98aad0Orig) {
+        __try { ret = ((void*(__fastcall*)(void*, void*, void*, void*))g_98aad0Orig)(a1, a2, a3, a4); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ret = nullptr; }
+    }
+    int n = ++g_q98N;
+    if (n <= 400) logf("q98: #%d a1=%p a2=%p a3=%p a4=%p ret=%p", n, a1, a2, a3, a4, ret);
+    return ret;
+}
+
+static void* g_371d30Orig = nullptr;
+static int g_consumeN = 0;
+// 2026-12-13：工厂 0x37B140（0x37241D 调用，参数 rcx=app rdx=ctx r8=entry(0x58) r9=&out）——
+// 用「每轮被调几次 + entry 内容」确认它是否就是「每轮创建我方 4 只猫」的点。
+static void* g_37b140Orig = nullptr;
+static int g_b140N = 0;
+static void __fastcall hook_37b140(void* a1, void* a2, void* a3, void* a4) {
+    int n = ++g_b140N;
+    if (n <= 40) {
+        int hp = -1, f24 = -1;
+        __try {
+            hp = *(int*)((char*)a3 + 0x20);
+            f24 = *(int*)((char*)a3 + 0x24);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        logf("factory37B140: #%d entry=%p hp=%d f24=%d ret=%p", n, a3, hp, f24, _ReturnAddress());
+    }
+    if (g_37b140Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_37b140Orig)(a1, a2, a3, a4);
+}
+static void __fastcall hook_371d30(void* a1, void* a2, void* a3, void* a4) {
+    int n = ++g_consumeN;
+    if (n <= 14) {
+        uintptr_t base = (uintptr_t)(hc_game_base());
+        void* sys = nullptr;
+        if (base) {
+            // 2026-12-13：sys 要现取——0x371D30 自己就是 call 0x378bb0(a1) 拿 sys（0x371D57），
+            // 外部缓存的 g_sysObj 会被别的调用覆盖（q=-1 的原因）。
+            __try { sys = ((void*(__fastcall*)(void*, void*))(base + 0x378BB0))(a1, a2); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        if (sys) {
+            char* tb = nullptr;
+            char* te = nullptr;
+            __try {
+                tb = *(char**)((char*)sys + 0x628);   // vector.begin（元素 0x58）
+                te = *(char**)((char*)sys + 0x630);   // vector.end
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            int cnt = (tb && te && te > tb) ? (int)((te - tb) / 0x58) : -1;
+            char hex[512] = {0};
+            if (tb && cnt > 0 && cnt < 64) {
+                for (int i = 0; i < cnt && i < 6; ++i) {
+                    int hp = 0, f24 = -1;
+                    __try {
+                        hp = *(int*)(tb + i * 0x58 + 0x20);
+                        f24 = *(int*)(tb + i * 0x58 + 0x24);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                    char one[64];
+                    _snprintf_s(one, sizeof(one), _TRUNCATE, "[%d hp=%d f24=%d]", i, hp, f24);
+                    strcat_s(hex, sizeof(hex), one);
+                }
+            }
+            logf("consume371: #%d sys=%p t628=%p cnt=%d %s", n, sys, tb, cnt, hex);
+        }
+    }
+    if (g_371d30Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_371d30Orig)(a1, a2, a3, a4);
+}
+
+static void* g_36f760Orig = nullptr;
+static void* g_lastCmd = nullptr;   // 2026-12-13：装场 cmd（0x36F760 的 a1），__mew_cat__ 用它取 app/ctx
+static int g_36f760Count = 0;
+// 2026-12-12：装场后延迟采样（看新 list 里的猫何时就位/何时少）。
+static DWORD WINAPI holder_late_thread(LPVOID) {
+    Sleep(600);  holder_stat("t+0.6s");
+    Sleep(1200); holder_stat("t+1.8s");
+    Sleep(2000); holder_stat("t+3.8s");
+    return 0;
+}
+static void log_roster(void* sys, const char* tag) {
+    if (!sys) { logf("%s roster: sys null", tag); return; }
+    char* b = nullptr; char* e = nullptr;
+    __try { b = *(char**)((char*)sys + 0x668); e = *(char**)((char*)sys + 0x670); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("%s roster: read fault", tag); return; }
+    int n = (b && e && e > b) ? (int)(e - b) / 0x20 : 0;
+    char buf[256] = {0};
+    for (int i = 0; i < n && i < 8; ++i) {
+        char* el = b + i * 0x20;
+        size_t len = 0; const char* s = nullptr;
+        __try {
+            len = *(size_t*)(el + 0x10);
+            s = (len > 15) ? *(const char**)el : el;
+            if (!s || len > 100) continue;
+            size_t off = strnlen(buf, sizeof(buf) - 1);
+            _snprintf_s(buf + off, sizeof(buf) - off, _TRUNCATE, "%s%.*s", off ? "|" : "", (int)len, s);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    logf("%s roster: n=%d [%s]", tag, n, buf);
+}
+static void __fastcall hook_36f760(void* cmd, void* levelStr) {
+    ++g_36f760Count;
+    g_lastCmd = cmd;
+    // 2026-12-12：快照/恢复暂时停用（22:44 实测读到垃圾），改为诊断探针，等结构看清再恢复。
+    // if (g_listSnapN == 0) take_holder_snapshot(); else restore_holder_snapshot();
+    if (g_36f760Count <= 12) holder_diag("in");
+    if (g_36f760Count < 40) logf("observe36: call #%d cmd=%p", g_36f760Count, cmd);
+    if (g_36f760Count < 8) log_roster(g_sysObj, "observe36");
+    if (g_36f760Orig) ((void(__fastcall*)(void*, void*))g_36f760Orig)(cmd, levelStr);
+    if (g_36f760Count <= 12) holder_diag("out");
+    if (g_lastFuzz[0]) CreateThread(nullptr, 0, holder_late_thread, nullptr, 0, nullptr);
+    // 2026-12-12：orig 后看 cmd+0x60 的 0x40 字节战斗上下文（0x3D2350 拷进来的）——找「继承」的载体。
+    if (g_36f760Count < 8 && cmd) {
+        unsigned char* c = (unsigned char*)cmd + 0x60;
+        char hex[2 * 0x40 + 1] = {0};
+        __try { for (int i = 0; i < 0x40; ++i) _snprintf_s(hex + i * 2, 3, _TRUNCATE, "%02x", c[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { hex[0] = 0; }
+        logf("observe36: ctx=%s", hex);
+    }
+}
+
+// 2026-12-12：fuzz 速度节流（speed-recon §4d）。0x373180 是两个驱动（0x36F760/0x375CB0）唯一的公共
+// 执行点；测试模式（app+0x15C0==1）下每动作 Sleep 50ms ≈ 2 倍慢。纯延迟，不丢动作、不改数据。
+static void* g_373180Orig = nullptr;
+static int g_throttleMs = 0;   // 2026-12-12 实测：Sleep 节流对稳定性/空转无帮助（22:06 仍 n=54 后无单位），默认关；要调试手动改 50。
+static int g_373LogN = 0;
+static void __fastcall hook_373180(void* a1, void* a2, void* a3, void* a4) {
+    __try {
+        uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+        void* app = *(void**)(base + 0x1404B30);
+        int flag = -1;
+        if (app) flag = *(volatile unsigned char*)((char*)app + 0x15C0);
+        if (g_373LogN < 3) { logf("throttle: app=%p flag=%d ms=%d", app, flag, g_throttleMs); g_373LogN++; }
+        if (app && flag == 1 && g_throttleMs > 0) Sleep(g_throttleMs);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (g_373180Orig) ((void(__fastcall*)(void*, void*, void*, void*))g_373180Orig)(a1, a2, a3, a4);
+}
+
+// 2026-12-12：Character destroying destructor（0x37C830）——只观测，不阻止。
+// 2026-12-12 23:0x 带鱼明确：不要阻止尸体摧毁（它是游戏原生机制，测试台不伪造状态）。
+static void* g_charDtorOrig = nullptr;
+static int g_dtorSkipN = 0;
+static void __fastcall hook_char_dtor(void* self, void* flags) {
+    if (g_dtorSkipN < 8) { logf("dtor: pass %p flags=%p", self, flags); g_dtorSkipN++; }
+    if (g_charDtorOrig) ((void(__fastcall*)(void*, void*))g_charDtorOrig)(self, flags);
+}
+
+static void* g_8c1d40Orig = nullptr;
+// 查表：先单焦点，再多目标表（每敌一个 bonus）
+static double focus_bonus_for(void* tgt) {
+    if (!tgt) return 0.0;
+    if (g_focusTarget && tgt == g_focusTarget) return g_focusBonus;
+    for (int i = 0; i < g_focusMapN; ++i)
+        if (g_focusMap[i].target == tgt) return g_focusMap[i].bonus;
+    return 0.0;
+}
+static double __fastcall hook_8c1d40(void* self, void* caster, void* rec, void* metric, int count) {
+    double r = 0.0;
+    __try {
+        r = ((double(__fastcall*)(void*, void*, void*, void*, int))g_8c1d40Orig)(self, caster, rec, metric, count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0.0; }
+    __try {
+        void* tgt = rec ? *(void**)rec : nullptr;
+        if (!g_focusTarget && g_focusMapN == 0 && g_focusLogN < 10) {   // 观察模式
+            logf("focus: obs tgt=%p score=%.3f count=%d", tgt, r, count);
+            ++g_focusLogN;
+        }
+        double fb = focus_bonus_for(tgt);
+        if (fb != 0.0) {
+            if (g_focusLogN < 12) { logf("focus: HIT tgt=%p score=%.3f bonus=%.1f", tgt, r, fb); ++g_focusLogN; }
+            // 2026-12-11 17:51：只对正向贡献加分（Inspire 给敌方加魔这类负贡献不被抬高）
+            if (r > 0.0) r += fb;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+// 2026-12-11：配置桥——run\stage_config.json 文件驱动（版本自增防重复应用）。
+// 格式：{"v":N, "focus":[{"target":"0x...","bonus":x}], "weights":{"key":v}}
+static long long g_configVersion = -1;
+static void config_apply() {
+    const char* path = mp("run\\stage_config.json");
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || !f) return;
+    char buf[8192] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (!n) return;
+    JVal root; char err[128] = {0};
+    if (!json_parse(buf, root, err, sizeof(err))) { logf("config: parse fail %s", err); return; }
+    long long v = (long long)root.num("v", -1);
+    if (v == g_configVersion) return;
+    g_configVersion = v;
+    const JVal* fa = root.get("focus");
+    if (fa && fa->t == JVal::ARR) {
+        focus_map_clear();
+        for (int i = 0; i < fa->count() && i < 16; ++i) {
+            const JVal& e = fa->at(i);
+            const char* ts = e.str("target", "");
+            unsigned long long tgt = 0;
+            if (ts && ts[0]) sscanf_s(ts, "%llx", &tgt);
+            if (tgt) focus_map_set((void*)tgt, e.num("bonus", 0));
+        }
+    }
+    int wn = 0;
+    const JVal* w = root.get("weights");
+    if (w && w->t == JVal::OBJ) {
+        for (auto& kv : w->o) {
+            if (kv.second.t == JVal::NUM) { weight_over_set("", kv.first.c_str(), kv.second.n); ++wn; }
+        }
+    }
+    logf("config: apply v=%lld focus=%d weights=%d", v, g_focusMapN, wn);
+}
+
+// 2026-12-11：阶段机——回合开始应用（配置桥优先 + 旧阶段命令兼容）
+struct StageDef {
+    char focusName[64];
+    double focusBonus;
+    int active;
+};
+static StageDef g_stage = {};
+static void stage_apply_at_turn(void* ch) {
+    config_apply();   // 配置桥（文件驱动）
+    if (!ch) return;
+    if (g_stage.active && g_stage.focusName[0]) {
+        void* tgt = find_char_by_name(g_stage.focusName);
+        if (tgt) { g_focusTarget = tgt; if (g_stage.focusBonus != 0.0) g_focusBonus = g_stage.focusBonus; }
+        else g_focusTarget = nullptr;
+    }
+    char nm[64] = {0};
+    if (host_name_of(ch, nm, sizeof(nm))) weight_over_apply(ch, nm);
+    logf("stage: apply ch=%p focus=%p bonus=%g", ch, g_focusTarget, g_focusBonus);
+}
+
+// 2026-12-11：TurnAction 构造（模板来自真机样本 + ui-bridge 纠正：结构实际 0x88 字节，+0x3C=0x74）。
+// 字段：+0x00 type / +0x04 ta04 / +0x08 ability* / +0x10 tx / +0x14 ty / +0x18 dx / +0x1C dy
+//       +0x20 actor* / +0x38=1 / +0x3C=0x74；+0x40..0x88 保留 0（type7 的 +0x78 子对象除外）。
+static void ta_make(unsigned char* ta, unsigned type, const void* ability,
+                    int tx, int ty, int dx, int dy, void* actor, unsigned ta04) {
+    memset(ta, 0, 0x88);
+    *(unsigned int*)ta = type;
+    *(unsigned int*)(ta + 0x04) = ta04;
+    *(const void**)(ta + 0x08) = ability;
+    *(int*)(ta + 0x10) = tx;
+    *(int*)(ta + 0x14) = ty;
+    *(int*)(ta + 0x18) = dx;
+    *(int*)(ta + 0x1C) = dy;
+    *(void**)(ta + 0x20) = actor;
+    *(unsigned int*)(ta + 0x38) = 1;
+    *(unsigned int*)(ta + 0x3C) = 0x74;
+}
+
+// 2026-12-11：移动指令——构造 TurnAction(type=2, DefaultMove) 直调 ApplyTurnAction。
+// 模板来自 14:22:50 真实 DefaultMove 样本；ability* 用最近一次同 actor 的 DefaultMove（hook_apply 缓存）。
+static void battle_move(int tx, int ty) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("bmove: no base/tc"); return; }
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor) { logf("bmove: no actor"); return; }
+    if (!g_lastMoveAbility || g_lastMoveActor != actor) {
+        logf("bmove: no cached DefaultMove ability (actor=%p cache=%p/%p)", actor, g_lastMoveAbility, g_lastMoveActor);
+        return;
+    }
+    int curX = 0, curY = 0;
+    {
+        const void* tobj = rdp(actor, off::Ch_TObj);
+        if (tobj) { curX = rdv<int>(tobj, off::TO_Tile, 0); curY = rdv<int>(tobj, off::TO_Tile + 4, 0); }
+    }
+    int mdx = (tx > curX) - (tx < curX);
+    int mdy = (ty > curY) - (ty < curY);
+    unsigned char ta[0x88];
+    ta_make(ta, 2, g_lastMoveAbility, tx, ty, mdx, mdy, actor,
+            g_lastMoveTa04 ? g_lastMoveTa04 : (g_lastTa04 ? g_lastTa04 : 0x226));
+    logf("bmove: tc=%p actor=%p ability=%p cur=(%d,%d) target=(%d,%d) dxdy=(%d,%d)",
+         g_tc, actor, g_lastMoveAbility, curX, curY, tx, ty, mdx, mdy);
+    g_selfCall = true;
+    __try { ((void(__fastcall*)(void*, void*))(base + 0x905000))(g_tc, ta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("bmove: fault"); }
+    g_selfCall = false;
+    logf("bmove: done");
+}
+// 2026-12-11：指令通道——走 SubmitAction(0x903A90) 入队（与 AI 同路：游戏自己 pop/apply，比直调安全）。
+// type<=1 直接返回；type=2 拷进 TC+0x40 队列，TurnControl::update pop 后调 ApplyTurnAction。
+static void battle_submit(int tx, int ty) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("bsubmit: no base/tc"); return; }
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor) { logf("bsubmit: no actor"); return; }
+    if (!g_lastMoveAbility || g_lastMoveActor != actor) {
+        logf("bsubmit: no cached DefaultMove ability (actor=%p cache=%p/%p)", actor, g_lastMoveAbility, g_lastMoveActor);
+        return;
+    }
+    int curX = 0, curY = 0;
+    {
+        const void* tobj = rdp(actor, off::Ch_TObj);
+        if (tobj) { curX = rdv<int>(tobj, off::TO_Tile, 0); curY = rdv<int>(tobj, off::TO_Tile + 4, 0); }
+    }
+    int mdx = (tx > curX) - (tx < curX);
+    int mdy = (ty > curY) - (ty < curY);
+    unsigned char ta[0x88];
+    ta_make(ta, 2, g_lastMoveAbility, tx, ty, mdx, mdy, actor,
+            g_lastMoveTa04 ? g_lastMoveTa04 : (g_lastTa04 ? g_lastTa04 : 0x226));
+    logf("bsubmit: tc=%p actor=%p ability=%p cur=(%d,%d) target=(%d,%d)", g_tc, actor, g_lastMoveAbility, curX, curY, tx, ty);
+    __try { ((void(__fastcall*)(void*, void*))(base + 0x903A90))(g_tc, ta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("bsubmit: fault"); }
+    logf("bsubmit: queued");
+}
+// 2026-12-11：读角色主动技能槽（Character+0xEC count / +0xF0 Ability**，4 槽，空槽 nullptr）。
+static const void* find_skill_by_name(void* actor, const char* name) {
+    int cnt = rdv<int>(actor, 0xEC, 0);
+    const void* data = rdp(actor, 0xF0);
+    if (!data || cnt <= 0 || cnt > 16) return nullptr;
+    for (int i = 0; i < cnt; ++i) {
+        const void* ab = rdp(data, i * sizeof(void*));
+        if (!ab) continue;
+        const void* def = rdp(ab, 0x28);
+        char nm[64] = {0};
+        if (def) read_string((const char*)def + 0x88, nm, sizeof(nm));
+        if (!strcmp(nm, name)) return ab;
+    }
+    return nullptr;
+}
+static void battle_skills() {
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor) { logf("bskills: no actor"); return; }
+    int cnt = rdv<int>(actor, 0xEC, 0);
+    const void* data = rdp(actor, 0xF0);
+    logf("bskills: actor=%p count=%d data=%p", actor, cnt, data);
+    for (int i = 0; i < cnt && i < 16; ++i) {
+        const void* ab = rdp(data, i * sizeof(void*));
+        char nm[64] = {0};
+        if (ab) { const void* def = rdp(ab, 0x28); if (def) read_string((const char*)def + 0x88, nm, sizeof(nm)); }
+        logf("bskills: [%d] %s (%p)", i, nm, ab);
+    }
+}
+// 2026-12-11：普通攻击——ability = Character+0xD8（bAttack 基础攻击实例），普攻只需目标地格。
+static void battle_attack(int tx, int ty) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("battack: no base/tc"); return; }
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor) { logf("battack: no actor"); return; }
+    const void* abil = rdp(actor, 0xD8);
+    if (!abil) { logf("battack: no bAttack (char+0xD8)"); return; }
+    int curX = 0, curY = 0;
+    {
+        const void* tobj = rdp(actor, off::Ch_TObj);
+        if (tobj) { curX = rdv<int>(tobj, off::TO_Tile, 0); curY = rdv<int>(tobj, off::TO_Tile + 4, 0); }
+    }
+    if (tx == curX && ty == curY) { logf("battack: refuse self-target (%d,%d)", tx, ty); return; }
+    int mdx = (tx > curX) - (tx < curX);
+    int mdy = (ty > curY) - (ty < curY);
+    unsigned char ta[0x88];
+    ta_make(ta, 2, abil, tx, ty, mdx, mdy, actor, g_lastTa04 ? g_lastTa04 : 0x226);
+    __try { *(void**)((char*)actor + 0xD8) = (void*)abil; }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    logf("battack: actor=%p ability=%p cur=(%d,%d) target=(%d,%d)", actor, abil, curX, curY, tx, ty);
+    __try { ((void(__fastcall*)(void*, void*))(base + 0x903A90))(g_tc, ta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("battack: fault"); }
+    logf("battack: queued");
+}
+// 2026-12-11：技能入队——用缓存的 ability（名匹配 + actor 匹配）构造 TA(type=2) → SubmitAction。
+static void battle_submit_skill(const char* name, int tx, int ty) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("bskill: no base/tc"); return; }
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor) { logf("bskill: no actor"); return; }
+    const void* abil = find_skill_by_name(actor, name);
+    if (!abil) {
+        for (int i = 0; i < 8; ++i)
+            if (g_lastAbilName[i][0] && !strcmp(g_lastAbilName[i], name) && g_lastAbilActor[i] == actor) { abil = g_lastAbil[i]; break; }
+    }
+    if (!abil) { logf("bskill: no ability '%s' for actor %p (slot or cache)", name, actor); return; }
+    int curX = 0, curY = 0;
+    {
+        const void* tobj = rdp(actor, off::Ch_TObj);
+        if (tobj) { curX = rdv<int>(tobj, off::TO_Tile, 0); curY = rdv<int>(tobj, off::TO_Tile + 4, 0); }
+    }
+    int mdx = (tx > curX) - (tx < curX);
+    int mdy = (ty > curY) - (ty < curY);
+    if (tx == curX && ty == curY) { logf("bskill: refuse self-target (%d,%d)", tx, ty); return; }
+    unsigned char ta[0x88];
+    ta_make(ta, 2, abil, tx, ty, mdx, mdy, actor, g_lastTa04 ? g_lastTa04 : 0x226);
+    // 2026-12-11：技能执行需要「选中态」（Character+0xD8，UI 点技能卡时设置）——这里模拟，免去手动点卡。
+    __try { *(void**)((char*)actor + 0xD8) = (void*)abil; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("bskill: select write fault"); }
+    logf("bskill: tc=%p actor=%p ability=%p name=%s cur=(%d,%d) target=(%d,%d)", g_tc, actor, abil, name, curX, curY, tx, ty);
+    __try { ((void(__fastcall*)(void*, void*))(base + 0x903A90))(g_tc, ta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("bskill: fault"); }
+    logf("bskill: queued");
+}
+// 2026-12-11：直接调 0x1138c0（Ability 执行函数）——绕过 ApplyTurnAction 外层（type 分派/尾部推进）。
+// 用于定位 __battle_move__ fault：若这里能执行，说明外层路径有问题；若也崩，说明 ability 实例缺前置状态。
+// 2026-12-11：运行时改 AI 权重——Brain+0x50 是 SpeculativeAbilityMetric（0x1D8 字节），
+// 偏移表见 tmp/20261211-brain/brain-weights.md §3.1。type: 0=double, 1=int32, 2=bool。
+struct WeightKey { const char* name; unsigned short off; unsigned char type; };
+static const WeightKey g_weightKeys[] = {
+    {"damage_ally", 0x00, 0}, {"damage_enemy", 0x08, 0}, {"heal_ally", 0x10, 0}, {"heal_enemy", 0x18, 0},
+    {"kill_enemy", 0x20, 0}, {"kill_ally", 0x28, 0}, {"debuff_ally", 0x30, 0}, {"buff_ally", 0x38, 0},
+    {"debuff_enemy", 0x40, 0}, {"buff_enemy", 0x48, 0}, {"damage_self", 0x50, 0}, {"heal_self", 0x58, 0},
+    {"buff_self", 0x60, 0}, {"debuff_self", 0x68, 0}, {"damage_ally_corpse", 0x70, 0},
+    {"damage_enemy_corpse", 0x78, 0}, {"damage_neutral_corpse", 0x80, 0}, {"revive_ally_corpse", 0x88, 0},
+    {"revive_enemy_corpse", 0x90, 0}, {"revive_neutral_corpse", 0x98, 0}, {"ally_corpse_priority", 0xA0, 1},
+    {"enemy_corpse_priority", 0xA4, 1}, {"neutral_corpse_priority", 0xA8, 1}, {"spawn_object", 0xB0, 0},
+    {"spawn_object_distance_to_enemy", 0xB8, 0}, {"spawn_object_distance_to_ally", 0xC0, 0},
+    {"spawn_object_preferred_distance", 0xC8, 0}, {"spend_mana_scale", 0xD0, 0}, {"negative_weight_scale", 0xD8, 0},
+    {"flat_cast_bonus", 0xE0, 0}, {"consider_total_damage", 0xE8, 2}, {"consider_secondary_damage", 0xE9, 2},
+    {"accurate_knockback", 0xEA, 2}, {"consider_overkill", 0xEB, 2}, {"consider_aoe", 0xEC, 2}, {"simple", 0xED, 2},
+};
+static void brain_weight(const char* who, const char* key, double val) {
+    void* ch = (who && who[0]) ? find_char_by_name(who) : (void*)rdp(g_tc, off::TC_CurActor);
+    if (!ch) { logf("bweight: no char '%s'", (who && who[0]) ? who : "(cur)"); return; }
+    void* brain = (void*)rdp(ch, 0x68);
+    if (!brain) { logf("bweight: no brain"); return; }
+    const WeightKey* wk = nullptr;
+    for (const auto& k : g_weightKeys) if (!strcmp(k.name, key)) { wk = &k; break; }
+    if (!wk) { logf("bweight: unknown key '%s'", key); return; }
+    char* p = (char*)brain + 0x50 + wk->off;
+    __try {
+        if (wk->type == 0) *(double*)p = val;
+        else if (wk->type == 1) *(int*)p = (int)val;
+        else *(unsigned char*)p = val != 0.0 ? 1 : 0;
+        logf("bweight: brain=%p %s = %g (off 0x%X type %d)", brain, key, val, wk->off, wk->type);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("bweight: write fault"); }
+}
+
+// 2026-12-11：读当前权重（27 项）——调权重前先看基线。托管中 char+0x68 是 GenericBrain，读的是它。
+static void brain_weights(const char* who) {
+    void* ch = (who && who[0]) ? find_char_by_name(who) : (void*)rdp(g_tc, off::TC_CurActor);
+    if (!ch) { logf("bweights: no char '%s'", (who && who[0]) ? who : "(cur)"); return; }
+    void* brain = (void*)rdp(ch, 0x68);
+    if (!brain) { logf("bweights: no brain"); return; }
+    char* p = (char*)brain + 0x50;
+    logf("bweights: char=%p brain=%p", ch, brain);
+    for (const auto& k : g_weightKeys) {
+        __try {
+            if (k.type == 0) logf("bweights: %s = %.3f", k.name, *(double*)(p + k.off));
+            else if (k.type == 1) logf("bweights: %s = %d", k.name, *(int*)(p + k.off));
+            else logf("bweights: %s = %d", k.name, (int)*(unsigned char*)(p + k.off));
+        } __except (EXCEPTION_EXECUTE_HANDLER) { logf("bweights: read fault @%s", k.name); break; }
+    }
+}
+
+// 2026-12-11：两级权重偏好（global + per-cat），持久化 run\host_weights.txt；
+// 每次 brain_set 后自动应用（解决瞬时托管重建 brain 丢权重）。
+struct WeightOver { char cat[64]; char key[64]; double val; };
+static WeightOver g_weightOver[64];
+static int g_weightOverN = 0;
+static void weight_over_save() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\host_weights.txt"), "w") != 0 || !f) return;
+    for (int i = 0; i < g_weightOverN; ++i)
+        fprintf(f, "%s %s %.6f\n", g_weightOver[i].cat[0] ? g_weightOver[i].cat : "global", g_weightOver[i].key, g_weightOver[i].val);
+    fclose(f);
+}
+static void weight_over_load() {
+    FILE* f = nullptr;
+    if (fopen_s(&f, mp("run\\host_weights.txt"), "r") != 0 || !f) return;
+    char line[256];
+    g_weightOverN = 0;
+    while (fgets(line, sizeof(line), f) && g_weightOverN < 64) {
+        char cat[64] = {0}, key[64] = {0}; double v = 0;
+        if (sscanf_s(line, "%63s %63s %lf", cat, (unsigned)sizeof(cat), key, (unsigned)sizeof(key), &v) == 3) {
+            WeightOver& o = g_weightOver[g_weightOverN];
+            strcpy_s(o.cat, cat); strcpy_s(o.key, key); o.val = v;
+            ++g_weightOverN;
+        }
+    }
+    fclose(f);
+    logf("weights: loaded %d overrides", g_weightOverN);
+}
+static void weight_over_set(const char* cat, const char* key, double v) {
+    if (!key || !key[0]) return;
+    const char* c = (cat && cat[0]) ? cat : "global";
+    for (int i = 0; i < g_weightOverN; ++i) {
+        if (!strcmp(g_weightOver[i].cat, c) && !strcmp(g_weightOver[i].key, key)) { g_weightOver[i].val = v; weight_over_save(); return; }
+    }
+    if (g_weightOverN < 64) {
+        WeightOver& o = g_weightOver[g_weightOverN++];
+        strcpy_s(o.cat, c); strcpy_s(o.key, key); o.val = v;
+        weight_over_save();
+    }
+}
+static void weight_over_apply(void* ch, const char* catName) {
+    if (!ch || !catName) return;
+    void* brain = (void*)rdp(ch, 0x68);
+    if (!brain) return;
+    int applied = 0;
+    for (int i = 0; i < g_weightOverN; ++i) {
+        WeightOver& o = g_weightOver[i];
+        if (o.cat[0] && strcmp(o.cat, "global") && strcmp(o.cat, catName)) continue;
+        const WeightKey* wk = nullptr;
+        for (const auto& k : g_weightKeys) if (!strcmp(k.name, o.key)) { wk = &k; break; }
+        if (!wk) continue;
+        char* p = (char*)brain + 0x50 + wk->off;
+        __try {
+            if (wk->type == 0) *(double*)p = o.val;
+            else if (wk->type == 1) *(int*)p = (int)o.val;
+            else *(unsigned char*)p = o.val != 0.0 ? 1 : 0;
+            ++applied;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+    }
+    logf("weights: apply %s -> %d overrides (brain=%p)", catName, applied, brain);
+}
+
+static void battle_exec(int tx, int ty) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("bexec: no base/tc"); return; }
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    if (!actor || !g_lastMoveAbility || g_lastMoveActor != actor) {
+        logf("bexec: actor=%p cache=%p/%p", actor, g_lastMoveAbility, g_lastMoveActor);
+        return;
+    }
+    unsigned char ta[0x88];
+    ta_make(ta, 2, g_lastMoveAbility, tx, ty, 0, 0, actor,
+            g_lastMoveTa04 ? g_lastMoveTa04 : 0x226);
+    logf("bexec: actor=%p ability=%p target=(%d,%d)", actor, g_lastMoveAbility, tx, ty);
+    __try { ((void(__fastcall*)(void*, void*, int))(base + 0x1138C0))(actor, ta, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("bexec: fault"); }
+    logf("bexec: done");
+}
+
+static void battle_end_turn() {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base || !g_tc) { logf("endturn: no base/tc"); return; }
+    // 模板来自真实 endTurn 样本（2026-12-11 14:23:30，ta_raw）：
+    // type=3, +0x04=0x226, actor=当前行动者, +0x38=1, +0x3C=0x7400，其余 0。
+    void* actor = (void*)rdp(g_tc, off::TC_CurActor);
+    unsigned char ta[0x88];
+    ta_make(ta, 3, nullptr, 0, 0, 0, 0, actor, 0x226);
+    logf("endturn: tc=%p actor=%p", g_tc, actor);
+    g_selfCall = true;
+    __try { ((void(__fastcall*)(void*, void*))(base + 0x905000))(g_tc, ta); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { logf("endturn: fault"); }
+    g_selfCall = false;
+    logf("endturn: done");
+}
+
+// 2026-12-11 回合读取/实时回合信息。逆向依据：tmp/20261211-brain/turn-order.md。
+// 队列：TC+0x118 哨兵 → 节点 {next@0, type@0x10, actor@0x18, vtbl@0x20, seq@0x28}；
+// TC+0x128 当前节点；TC+0x68 当前行动者。type==7=已消费；死亡单位执行时跳过（信息层也过滤）。
+// 信息与记录分开：这里只读信息（当前+后续）；已发生序列在 run\turn_history.jsonl（记录层，不随死亡抹除）。
+
+// 节点是否是「真正会行动」的单位：type!=7、actor 存活、未死亡、HP>0。
+static bool turn_unit_ok(const void* p, const void** chOut) {
+    if (!p) return false;
+    if (rdv<int>(p, off::Plan_Type, -1) == 7) return false;
+    const void* ch = rdp(p, off::Plan_Actor);
+    if (!ch) return false;
+    const void* vt = rdp(p, off::Plan_Vtbl);
+    void* liveVt = nullptr;
+    if (!read_bytes((const char*)ch - 8, &liveVt, sizeof(liveVt)) || liveVt != vt) return false;
+    if (rdv<unsigned char>(ch, off::Ch_Dead, 0)) return false;
+    if (rdv<int>(ch, off::Ch_HP, -1) <= 0) return false;
+    if (chOut) *chOut = ch;
+    return true;
+}
+
+// 单个单位的 JSON 片段（turn_state.json 用）。
+static int unit_json(const void* ch, char* out, int cap) {
+    if (!ch || cap <= 0) { if (cap > 0) out[0] = 0; return 0; }
+    char nm[64] = {0};
+    host_name_of((void*)ch, nm, sizeof(nm));
+    return _snprintf_s(out, cap, _TRUNCATE,
+        "{\"name\":\"%s\",\"ptr\":\"%p\",\"team\":%d,\"kind\":%d,\"hp\":%d,\"mhp\":%d,\"ini\":%d,\"elite\":%d,\"champion\":%d,\"dead\":%d}",
+        nm, ch, (int)rdv<short>(ch, off::Ch_Team, -1), rdv<int>(ch, off::Ch_Kind, -1),
+        rdv<int>(ch, off::Ch_HP, -1), rdv<int>(ch, off::Ch_MaxHP, -1),
+        rdv<int>(ch, off::Ch_Initiative, -1),
+        rdv<unsigned char>(ch, off::Ch_Elite, 0) ? 1 : 0,
+        rdv<unsigned char>(ch, off::Ch_Champion, 0) ? 1 : 0,
+        rdv<unsigned char>(ch, off::Ch_Dead, 0) ? 1 : 0);
+}
+
+// 实时写 run\turn_state.json：current（TC+0x68）+ queue（cur→head，过滤死亡/已消费）。
+// 召唤/复活的新节点会自然出现在 queue 里（每次采样重读，不缓存）。
+static void turn_state_write() {
+    static uint64_t lastHash = 0;
+    char body[8192]; int at = 0;
+    int battle = (g_tc && g_battleActive) ? 1 : 0;
+    int gameRound = g_tc ? rdv<int>(g_tc, off::TC_GameRound, -1) : -1;
+    int roundNow = gameRound >= 0 ? gameRound : (int)g_turnRound;   // 以游戏轮数为准（含第 0 轮）
+    at += _snprintf_s(body + at, sizeof(body) - at, _TRUNCATE,
+        "\"battle\":%d,\"round\":%d,\"current\":", battle, roundNow);
+    {
+        const void* now = g_tc ? rdp(g_tc, off::TC_CurActor) : nullptr;
+        char tmp[512]; int n = unit_json(now, tmp, sizeof(tmp));
+        at += _snprintf_s(body + at, sizeof(body) - at, _TRUNCATE, "%s", n > 0 ? tmp : "null");
+    }
+    at += _snprintf_s(body + at, sizeof(body) - at, _TRUNCATE, ",\"queue\":[");
+    int nq = 0, drops = 0;
+    if (g_tc) {
+        const void* head = rdp(g_tc, off::TC_PlanHead);
+        const void* cur  = rdp(g_tc, off::TC_PlanCur);
+        for (const void* p = cur; p && p != head && nq < 32 && at < (int)sizeof(body) - 700; p = rdp(p, off::Plan_Next)) {
+            const void* ch = nullptr;
+            if (!turn_unit_ok(p, &ch)) { ++drops; continue; }
+            char tmp[512]; int n = unit_json(ch, tmp, sizeof(tmp));
+            if (n > 0) at += _snprintf_s(body + at, sizeof(body) - at, _TRUNCATE, "%s%s", nq ? "," : "", tmp);
+            ++nq;
+        }
+    }
+    at += _snprintf_s(body + at, sizeof(body) - at, _TRUNCATE, "],\"dropped\":%d", drops);
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < at; ++i) { h ^= (unsigned char)body[i]; h *= 1099511628211ull; }
+    if (h == lastHash) return;   // 无变化不写盘
+    lastHash = h;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char out[8400];
+    _snprintf_s(out, sizeof(out), _TRUNCATE,
+        "{\"t\":\"%04d-%02d-%02d %02d:%02d:%02d\",%s}\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, body);
+    write_text_file(mp("run\\turn_state.json"), out);
+}
+
+// 手动 dump（验证用）：当前 + 后续（过滤死亡/已消费）+ 镜像对照。
+static void dump_turn_order() {
+    void* tc = g_tc;
+    if (!tc) { logf("turn_order: no TurnControl (not in battle)"); return; }
+    const void* head = rdp(tc, off::TC_PlanHead);
+    const void* cur  = rdp(tc, off::TC_PlanCur);
+    const void* now  = rdp(tc, off::TC_CurActor);
+    uint64_t size = rdv<uint64_t>(tc, off::TC_PlanSize, 0);
+    char nowName[64] = {0};
+    if (now) host_name_of((void*)now, nowName, sizeof(nowName));
+    int gameRound = rdv<int>(tc, off::TC_GameRound, -1);
+    int roundNow = gameRound >= 0 ? gameRound : (int)g_turnRound;
+    logf("turn_order: round=%d tc=%p cur=%p size=%llu current=%p(%s)",
+         roundNow, tc, cur, (unsigned long long)size, now, nowName);
+    int idx = 0, drops = 0;
+    for (const void* p = cur; p && p != head && idx < 64; p = rdp(p, off::Plan_Next)) {
+        const void* ch = nullptr;
+        if (!turn_unit_ok(p, &ch)) { ++drops; continue; }
+        char nm[64] = {0};
+        host_name_of((void*)ch, nm, sizeof(nm));
+        logf("turn_order: [%d] %s ini=%d tie=%d team=%d hp=%d elite=%d champion=%d ch=%p",
+             idx, nm, rdv<int>(ch, off::Ch_Initiative, -1), rdv<int>(ch, off::Ch_TieBreak, -1),
+             (int)rdv<short>(ch, off::Ch_Team, -1), rdv<int>(ch, off::Ch_HP, -1),
+             rdv<unsigned char>(ch, off::Ch_Elite, 0) ? 1 : 0,
+             rdv<unsigned char>(ch, off::Ch_Champion, 0) ? 1 : 0, ch);
+        ++idx;
+    }
+    if (idx == 0) logf("turn_order: no pending actions");
+    if (drops) logf("turn_order: skipped dead/consumed nodes=%d", drops);
+    // 镜像对照：holder 里存活单位按 0x954 降序 / 0x958 降序（NextTurn 重建口径，未做 team 过滤）。
+    if (g_tc) {
+        const void* scene  = rdp(g_tc, off::TC_Scene);
+        const void* sub    = rdp(scene, off::Scene_Sub);
+        const void* holder = rdp(sub, off::Sub_Holder);
+        const void* list   = rdp(holder, off::Holder_List);
+        if (list) {
+            uint32_t count = rdv<uint32_t>(list, off::List_Count, 0);
+            const void* data = rdp(list, off::List_Data);
+            struct MirrorRow { const void* ch; int ini, tie; char name[64]; };
+            MirrorRow rows[64];
+            int n = 0;
+            if (data && count > 0 && count <= 254) {
+                for (uint32_t i = 0; i < count && n < 64; ++i) {
+                    const void* ch = rdp(data, i * sizeof(void*));
+                    if (!ch) continue;
+                    if (rdv<unsigned char>(ch, off::Ch_Dead, 0)) continue;
+                    if (!rdv<unsigned char>(ch, off::Ch_TakesTurns, 0)) continue;   // 只列参战单位
+                    MirrorRow& r = rows[n];
+                    r.ch = ch;
+                    r.ini = rdv<int>(ch, off::Ch_Initiative, -1);
+                    r.tie = rdv<int>(ch, off::Ch_TieBreak, -1);
+                    host_name_of((void*)ch, r.name, sizeof(r.name));
+                    ++n;
+                }
+            }
+            std::sort(rows, rows + n, [](const MirrorRow& a, const MirrorRow& b) {
+                if (a.ini != b.ini) return a.ini > b.ini;
+                return a.tie > b.tie;
+            });
+            for (int i = 0; i < n; ++i)
+                logf("turn_order: mirror[%d] %s ini=%d tie=%d ch=%p", i, rows[i].name, rows[i].ini, rows[i].tie, rows[i].ch);
+        }
+    }
+}
+
+// 2026-12-11：单单位回合信息（只读）。名字为空 = TC 的下一行动者。
+static void dump_unit_info(const char* name) {
+    void* ch = (name && name[0]) ? find_char_by_name(name) : (void*)rdp(g_tc, off::TC_NextActor);
+    if (!ch) { logf("unit_info: not found '%s'", (name && name[0]) ? name : "(next)"); return; }
+    char nm[64] = {0};
+    host_name_of(ch, nm, sizeof(nm));
+    int hp = rdv<int>(ch, off::Ch_HP, -1), mhp = rdv<int>(ch, off::Ch_MaxHP, -1);
+    int sh = rdv<int>(ch, off::Ch_Shield, -1);
+    int team = (int)rdv<short>(ch, off::Ch_Team, -1);
+    int kind = rdv<int>(ch, off::Ch_Kind, -1);
+    int ini = rdv<int>(ch, off::Ch_Initiative, -9999), tie = rdv<int>(ch, off::Ch_TieBreak, -9999);
+    int elite = rdv<unsigned char>(ch, off::Ch_Elite, 0) ? 1 : 0;
+    int champ = rdv<unsigned char>(ch, off::Ch_Champion, 0) ? 1 : 0;
+    int takes = rdv<unsigned char>(ch, off::Ch_TakesTurns, 0) ? 1 : 0;
+    int disp  = rdv<unsigned char>(ch, off::Ch_Disperse, 0) ? 1 : 0;
+    int isDead = rdv<unsigned char>(ch, off::Ch_Dead, 0) ? 1 : 0;
+    int bA = rdv<int>(ch, off::Ch_BonusA, -1), bB = rdv<int>(ch, off::Ch_BonusB, -1), bS = rdv<int>(ch, off::Ch_BonusStep, -1);
+    logf("unit_info: name=%s ptr=%p team=%d kind=%d hp=%d/%d sh=%d ini=%d tie=%d elite=%d champion=%d takes=%d disperse=%d dead=%d downed=%d bonusA=%d bonusB=%d bonusStep=%d",
+         nm, ch, team, kind, hp, mhp, sh, ini, tie, elite, champ, takes, disp, isDead,
+         (isDead || hp <= 0) ? 1 : 0, bA, bB, bS);
+    uint32_t n = rdv<uint32_t>(ch, off::Ch_PassCount, 0);
+    const void* data = rdp(ch, off::Ch_PassData);
+    int shown = 0;
+    if (data && n <= 128) {
+        for (uint32_t i = 0; i < n && shown < 32; ++i) {
+            const void* p = rdp(data, i * sizeof(void*));
+            if (!p) continue;
+            char cls[96];
+            if (rtti_name(p, cls, sizeof(cls))[0] == '?') continue;
+            const char* c = strrchr(cls, ':');
+            c = c ? c + 1 : cls;
+            logf("unit_info:   pass[%u] %s stk=%d", i, c, rdv<int>(p, off::Pass_Stacks, 0));
+            ++shown;
+        }
+    }
+    if (shown == 0) logf("unit_info:   pass none");
+}
+
+// 2026-12-11：战场 AI / 托管命令集中分发（返回 true = 已处理）。命令解析从主 if 链移到这里。
+static volatile unsigned long g_softWatchUntil = 0;   // 2026-12-12：soft_reset 观察窗（scene 时间线）
+// 2026-12-12 23:5x：跳过场（dll 内按键，不依赖外部 powershell 进程）。状态机在 OTHER（过场）时发一次。
+// 实测外部进程的坑：ForceForeground 后焦点会跑掉（跑到 DSH 窗口），后续点击全打偏 → 没跳过。
+// 这里每次按之前自己 SetForegroundWindow，且只在 dll 线程里做。
+static DWORD WINAPI skip_intro_thread(LPVOID p) {
+    int hold = (int)(intptr_t)p;
+    HWND h = FindWindowA(nullptr, "Mewgenics!");
+    if (!h) { logf("skipintro: no window"); return 0; }
+    SetForegroundWindow(h);
+    Sleep(150);
+    RECT r = {0};
+    GetWindowRect(h, &r);
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = (LONG)((long long)cx * 65535 / (sw > 1 ? sw - 1 : 1));
+    in.mi.dy = (LONG)((long long)cy * 65535 / (sh > 1 ? sh - 1 : 1));
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    SendInput(1, &in, sizeof(INPUT));
+    Sleep(60);
+    in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &in, sizeof(INPUT));
+    for (int t = 0; t < hold; t += 100) {
+        Sleep(100);
+        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(INPUT));
+    logf("skipintro: held %dms at %d,%d fg=%p", hold, cx, cy, GetForegroundWindow());
+    return 0;
+}
+// 2026-12-13：按名字造猫的调用体（std::string 构造放这里，避开 C2712：__try 不能在对象展开函数里）
+static void* call_factory_37ae70(uintptr_t base, void* app, void* ctx, const char* nm) {
+    std::string s(nm);
+    return ((void*(__fastcall*)(void*, void*, void*))(base + 0x37AE70))(app, ctx, &s);
+}
+static void* safe_mewcat(uintptr_t base, void* app, void* ctx, const char* nm) {
+    __try { return call_factory_37ae70(base, app, ctx, nm); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+static bool battle_ai_cmd(const char* name, char lines[][2048], int ln) {
+    if (!strcmp(name, "__console_ptr__")) { console_probe(); return true; }
+    if (!strcmp(name, "__skipintro__")) {   // 2026-12-12：跳过场（dll 内按键；状态机在 OTHER 时发一次）
+        int ms = 2000;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &ms);
+        CreateThread(nullptr, 0, skip_intro_thread, (LPVOID)(intptr_t)ms, 0, nullptr);
+        logf("skipintro: requested %dms", ms);
+        return true;
+    }
+    if (!strcmp(name, "__mew_cat__")) {   // 2026-12-13：按名字工厂直接造一只猫（0x37AE70）
+        const char* nm = lines[1][0] ? lines[1] : "";
+        void* cmd = g_lastCmd;
+        if (!cmd || !nm[0]) { logf("mewcat: no cmd/name"); return true; }
+        void* ctx = nullptr;
+        void* app = nullptr;
+        __try {
+            ctx = *(void**)((char*)cmd + 0x18);
+            app = ctx ? *(void**)((char*)ctx + 8) : nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        uintptr_t base = (uintptr_t)(hc_game_base());
+        if (!app || !base) { logf("mewcat: no app (cmd=%p)", cmd); return true; }
+        void* ch = safe_mewcat(base, app, ctx, nm);
+        if (!ch) logf("mewcat: factory returned null/fault for %s", nm);
+        if (ch) {
+            __try { *(short*)((char*)ch + 0x350) = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}   // team=1
+            logf("mewcat: created %s -> %p", nm, ch);
+            holder_stat("after_mewcat");
+        }
+        return true;
+    }
+    if (!strcmp(name, "__cat_state__")) {   // 2026-12-13：读 4 只猫的 CatData（base/inj/stats）
+        void* sys = sys_of_cmd(g_lastCmd);
+        int n = cat_state_walk(sys, 0, 1);
+        logf("cat_state: done n=%d", n);
+        return true;
+    }
+    if (!strcmp(name, "__cat_reset_inj__")) {   // 2026-12-13：开关「每轮装场前清伤残」
+        int v = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &v);
+        g_resetInj = v >= 1 ? 1 : 0;
+        logf("reset_inj: mode=%d", g_resetInj);
+        return true;
+    }
+    if (!strcmp(name, "__reset_units__")) {   // 2026-12-13：每轮满编实验开关（装场入口清 +0x7AC）
+        int v = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &v);
+        g_resetUnits = v >= 1 ? 1 : 0;
+        logf("reset_units: mode=%d", g_resetUnits);
+        return true;
+    }
+    if (!strcmp(name, "__holder_dump__")) { holder_dump(); return true; }
+    if (!strcmp(name, "__holder_diag__")) { holder_diag("manual"); return true; }
+    if (!strcmp(name, "__exec__")) {
+        const char* l = lines[1][0] ? lines[1] : "";
+        if (strstr(l, "fuzz_test")) rotate_log_now();   // 2026-12-13：每次 fuzz_test 前归档旧日志
+        // 2026-12-12：soft_reset 后每 100ms 打一条 scene 时间线——定位「过场动画到底从哪一刻开始」。
+        if (strstr(l, "soft_reset")) { g_softWatchUntil = GetTickCount() + 25000; logf("softwatch: start (cmd=%s)", l); }
+        exec_console_line(l);
+        return true;
+    }
+    if (!strcmp(name, "__endturn__")) { battle_end_turn(); return true; }
+    if (!strcmp(name, "__brain_auto__")) {   // 2026-12-11：托管总开关 0 关 / 1 开（名单里的猫）
+        int v = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &v);
+        g_hostMode = v >= 1 ? 1 : 0;
+        logf("brain_auto: auto=%d", g_hostMode);
+        host_save_config();
+        return true;
+    }
+    if (!strcmp(name, "__host_add__")) {   // 名单：加名字
+        const char* nm = lines[1][0] ? lines[1] : "";
+        host_ui_add_name(nm);
+        return true;
+    }
+    if (!strcmp(name, "__host_del__")) {   // 名单：删名字
+        const char* nm = lines[1][0] ? lines[1] : "";
+        host_ui_del_name(nm);
+        return true;
+    }
+    if (!strcmp(name, "__host_clear__")) {
+        g_hostNameN = 0;
+        logf("host_ui: clear list");
+        return true;
+    }
+    if (!strcmp(name, "__host_now__")) {   // 立即托管/取消托管：名字 + 0|1
+        const char* nm = lines[1][0] ? lines[1] : "";
+        int on = 1;
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &on);
+        host_ui_set_hosted(nm, on);
+        return true;
+    }
+    if (!strcmp(name, "__host_list__")) {   // 列我方单位 + 状态（读快照）
+        int n = g_hostSnapN;
+        logf("host_list: mode=%d count=%d", g_hostMode, n);
+        for (int i = 0; i < n; ++i)
+            logf("host_list: [%d] %s hp=%d/%d hosted=%d inlist=%d", i, g_hostSnap[i].name,
+                 g_hostSnap[i].hp, g_hostSnap[i].mhp, g_hostSnap[i].hosted, g_hostSnap[i].inlist);
+        return true;
+    }
+    if (!strcmp(name, "__battle_move__")) {
+        int tx = 0, ty = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &tx);
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &ty);
+        battle_move(tx, ty);
+        return true;
+    }
+    if (!strcmp(name, "__battle_submit__")) {   // 2026-12-11：入队（SubmitAction 0x903A90）
+        int tx = 0, ty = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &tx);
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &ty);
+        battle_submit(tx, ty);
+        return true;
+    }
+    if (!strcmp(name, "__battle_submit_skill__")) {   // 2026-12-11：技能入队（名 tx ty）
+        const char* sn = lines[1][0] ? lines[1] : "";
+        int tx = 0, ty = 0;
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &tx);
+        if (lines[3][0]) sscanf_s(lines[3], "%d", &ty);
+        battle_submit_skill(sn, tx, ty);
+        return true;
+    }
+    if (!strcmp(name, "__battle_skills__")) {   // 2026-12-11：列出当前行动者主动技能槽
+        battle_skills();
+        return true;
+    }
+    if (!strcmp(name, "__turn_order__")) {   // 2026-12-11：剩余行动顺序（只读）
+        dump_turn_order();
+        return true;
+    }
+    if (!strcmp(name, "__unit_info__")) {   // 2026-12-11：单位回合信息（只读）
+        dump_unit_info(lines[1][0] ? lines[1] : "");
+        return true;
+    }
+    if (!strcmp(name, "__turn_history__")) {   // 2026-12-11：本场已发生的行动序列（记录层，可查阅/复盘）
+        int n = (int)g_turnRecN;
+        logf("turn_history: round=%d count=%d", (int)g_turnRound, n);
+        for (int i = 0; i < n; ++i)
+            logf("turn_history: R%d [%d] %s kind=%d t=%s%s",
+                 g_turnRec[i].round, i, g_turnRec[i].name, g_turnRec[i].kind, g_turnRec[i].t,
+                 g_turnRec[i].ch ? "" : "  (env)");
+        return true;
+    }
+    if (!strcmp(name, "__battle_attack__")) {   // 2026-12-11：普攻（bAttack 到地格 tx ty）
+        int tx = 0, ty = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &tx);
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &ty);
+        battle_attack(tx, ty);
+        return true;
+    }
+    if (!strcmp(name, "__battle_exec__")) {
+        int tx = 0, ty = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &tx);
+        if (lines[2][0]) sscanf_s(lines[2], "%d", &ty);
+        battle_exec(tx, ty);
+        return true;
+    }
+    if (!strcmp(name, "__brain_set__")) {
+        const char* who = lines[1][0] ? lines[1] : "";
+        const char* bn = lines[2][0] ? lines[2] : "GenericBrain";
+        brain_set(who, bn);
+        return true;
+    }
+    if (!strcmp(name, "__brain_restore__")) {   // 2026-12-11：退出托管（恢复旧 brain）
+        const char* who = lines[1][0] ? lines[1] : "";
+        brain_restore(who);
+        return true;
+    }
+    if (!strcmp(name, "__brain_weight__")) {
+        const char* who = lines[1][0] ? lines[1] : "";
+        const char* key = lines[2][0] ? lines[2] : "";
+        double val = 0;
+        if (lines[3][0]) sscanf_s(lines[3], "%lf", &val);
+        brain_weight(who, key, val);
+        return true;
+    }
+    if (!strcmp(name, "__brain_weights__")) {   // 2026-12-11：读当前 27 项权重
+        const char* who = lines[1][0] ? lines[1] : "";
+        brain_weights(who);
+        return true;
+    }
+    if (!strcmp(name, "__weight_global__")) {   // 2026-12-11：全局权重偏好 键 值（所有猫）
+        const char* key = lines[1][0] ? lines[1] : "";
+        double v = 0;
+        if (lines[2][0]) sscanf_s(lines[2], "%lf", &v);
+        weight_over_set("", key, v);
+        logf("weights: global %s = %g", key, v);
+        void* cur = (void*)rdp(g_tc, off::TC_CurActor);
+        if (cur && rdp(cur, 0x68)) { char cn[64] = {0}; if (host_name_of(cur, cn, sizeof(cn))) weight_over_apply(cur, cn); }
+        return true;
+    }
+    if (!strcmp(name, "__weight_cat__")) {   // 2026-12-11：单猫权重偏好 猫 键 值
+        const char* cn = lines[1][0] ? lines[1] : "";
+        const char* key = lines[2][0] ? lines[2] : "";
+        double v = 0;
+        if (lines[3][0]) sscanf_s(lines[3], "%lf", &v);
+        weight_over_set(cn, key, v);
+        logf("weights: cat %s %s = %g", cn, key, v);
+        void* ch = find_char_by_name(cn);
+        if (ch && rdp(ch, 0x68)) weight_over_apply(ch, cn);
+        return true;
+    }
+    if (!strcmp(name, "__weight_show__")) {
+        logf("weights: %d overrides", g_weightOverN);
+        for (int i = 0; i < g_weightOverN; ++i)
+            logf("weights: [%d] %s %s = %g", i, g_weightOver[i].cat[0] ? g_weightOver[i].cat : "global", g_weightOver[i].key, g_weightOver[i].val);
+        return true;
+    }
+    if (!strcmp(name, "__focus_set__")) {   // 2026-12-11：目标级评分偏置——指定单位
+        const char* who = lines[1][0] ? lines[1] : "";
+        void* ch = find_char_by_name(who);
+        g_focusTarget = ch;
+        g_focusLogN = 0;
+        logf("focus: set '%s' -> %p", who, ch);
+        return true;
+    }
+    if (!strcmp(name, "__focus_ptr__")) {   // 指针直接聚焦（名字匹配不到时用）
+        unsigned long long p = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%llx", &p);
+        g_focusTarget = (void*)p;
+        g_focusLogN = 0;
+        logf("focus: set ptr %p", (void*)p);
+        return true;
+    }
+    if (!strcmp(name, "__focus_clear__")) {
+        g_focusTarget = nullptr;
+        g_focusLogN = 0;
+        logf("focus: cleared");
+        return true;
+    }
+    if (!strcmp(name, "__focus_bonus__")) {
+        double v = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%lf", &v);
+        g_focusBonus = v;
+        logf("focus: bonus=%g", v);
+        return true;
+    }
+    if (!strcmp(name, "__focus_map__")) {   // 2026-12-11：调试——多目标偏置 <hex> <bonus> [<hex> <bonus> ...]
+        focus_map_clear();
+        for (int i = 1; i + 1 < ln; i += 2) {
+            unsigned long long t = 0; double b = 0;
+            if (lines[i][0]) sscanf_s(lines[i], "%llx", &t);
+            if (lines[i + 1][0]) sscanf_s(lines[i + 1], "%lf", &b);
+            if (t) focus_map_set((void*)t, b);
+        }
+        logf("focus_map: %d entries", g_focusMapN);
+        return true;
+    }
+    if (!strcmp(name, "__config_reload__")) {
+        g_configVersion = -1;
+        config_apply();
+        logf("config: reloaded v=%lld", g_configVersion);
+        return true;
+    }
+    if (!strcmp(name, "__config_show__")) {
+        logf("config: v=%lld focusN=%d", g_configVersion, g_focusMapN);
+        for (int i = 0; i < g_focusMapN; ++i)
+            logf("config: focus[%d] %p = %g", i, g_focusMap[i].target, g_focusMap[i].bonus);
+        for (int i = 0; i < g_weightOverN; ++i)
+            logf("config: weight [%s] %s = %g", g_weightOver[i].cat[0] ? g_weightOver[i].cat : "global", g_weightOver[i].key, g_weightOver[i].val);
+        return true;
+    }
+    if (!strcmp(name, "__stage_set__")) {   // 2026-12-11：阶段定义 焦点名 bonus [key=val ...]
+        const char* focus = lines[1][0] ? lines[1] : "";
+        double bonus = 0;
+        if (lines[2][0]) sscanf_s(lines[2], "%lf", &bonus);
+        strcpy_s(g_stage.focusName, focus);
+        g_stage.focusBonus = bonus;
+        g_stage.active = 1;
+        for (int i = 3; i < 16 && i < ln; ++i) {   // 可选权重覆盖：每行 key=val
+            char key[64] = {0}; double v = 0;
+            if (sscanf_s(lines[i], "%63[^=]=%lf", key, (unsigned)sizeof(key), &v) == 2)
+                weight_over_set("", key, v);
+        }
+        logf("stage: set focus='%s' bonus=%g", focus, bonus);
+        return true;
+    }
+    if (!strcmp(name, "__stage_ptr__")) {   // 指针版阶段：<hex 目标> <bonus>（名字匹配不可靠时用）
+        unsigned long long p = 0;
+        double bonus = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%llx", &p);
+        if (lines[2][0]) sscanf_s(lines[2], "%lf", &bonus);
+        g_stage.focusName[0] = 0;
+        g_stage.focusBonus = bonus;
+        g_stage.active = 1;
+        g_focusTarget = (void*)p;
+        g_focusBonus = bonus;
+        logf("stage: set ptr %p bonus=%g", (void*)p, bonus);
+        return true;
+    }
+    if (!strcmp(name, "__stage_clear__")) {
+        g_stage.active = 0;
+        g_focusTarget = nullptr;
+        g_focusBonus = 0;
+        logf("stage: cleared");
+        return true;
+    }
+    if (!strcmp(name, "__stage_show__")) {
+        logf("stage: active=%d focus='%s' bonus=%g", g_stage.active, g_stage.focusName, g_stage.focusBonus);
+        return true;
+    }
+    if (!strcmp(name, "__brain_mode__")) {
+        int mode = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &mode);
+        g_aiMode = mode;
+        g_aiModeSkill[0] = 0;
+        const char* who = "";
+        if (mode == 2) {
+            if (lines[2][0]) strcpy_s(g_aiModeSkill, lines[2]);
+            if (lines[3][0]) who = lines[3];
+        } else if (lines[2][0]) {
+            who = lines[2];
+        }
+        g_aiModeActor = who[0] ? find_char_by_name(who) : nullptr;
+        logf("brain_mode: mode=%d actor=%p skill='%s'", g_aiMode, g_aiModeActor, g_aiModeSkill);
+        return true;
+    }
+    if (!strcmp(name, "__brain_watch__")) {   // 2026-12-11：自动暂停——命中动作后冻结
+        g_watchKind = 0; g_watchVal[0] = 0; g_watchType = 0;
+        const char* kind = lines[1];
+        if (!strcmp(kind, "skill") && lines[2][0]) { g_watchKind = 1; strcpy_s(g_watchVal, lines[2]); }
+        else if (!strcmp(kind, "type") && lines[2][0]) { g_watchKind = 2; sscanf_s(lines[2], "%d", &g_watchType); }
+        else if (!strcmp(kind, "actor") && lines[2][0]) { g_watchKind = 3; strcpy_s(g_watchVal, lines[2]); }
+        logf("brain_watch: kind=%d val='%s' type=%d", g_watchKind, g_watchVal, g_watchType);
+        return true;
+    }
+    if (!strcmp(name, "__brain_resume__")) {   // 2026-12-11：解除暂停/监听
+        g_aiMode = 0;
+        g_aiModeActor = nullptr;
+        g_watchKind = 0; g_watchVal[0] = 0; g_watchType = 0;
+        logf("brain_resume: cleared mode/watch");
+        return true;
+    }
+    return false;
 }
 
 // Character::ReceiveDamage(const DamageInstance&) -- rcx=target, rdx=&DamageInstance
@@ -2206,7 +4742,7 @@ static void undo_move() {
     g_moveUndoN = 0;
 }
 static void mark_cats(const char* keysCsv, const char* mark) {
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     void* game1 = *(void**)(base + SLOT_GAME_PTR);
     if (!game1) { logf("mark_cats: no game"); return; }
     void* catMap = *(void**)((char*)game1 + 0x598);
@@ -3098,7 +5634,7 @@ static void(__fastcall* g_openOrig)(void*, void*, char) = nullptr;
 static volatile DWORD g_lastDrawerSeen = 0;        // 最近一次 cdraw（家园 UI 活跃信号）
 static volatile LONG  g_forceRebuild = 0;          // __select_refresh__：让 keeper 强制重建
 static void* scan_qword_instances(unsigned long long vt_rva, int key_filter) {
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     unsigned long long vt = base + vt_rva;
     unsigned char pat[8]; memcpy(pat, &vt, 8);
     HANDLE h = GetCurrentProcess();
@@ -3162,7 +5698,7 @@ static volatile LONG g_hcBusy = 0;
 static bool hc_valid(void* hc, int key) {
     if (!hc) return false;
     __try {
-        if (*(unsigned long long*)hc != (unsigned long long)g_mj.GetGameBase() + RVA_VT_HOUSECAT) return false;
+        if (*(unsigned long long*)hc != (unsigned long long)hc_game_base() + RVA_VT_HOUSECAT) return false;
         return (int)*(unsigned long long*)((char*)hc + 0x80) == key;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -3179,7 +5715,7 @@ static bool hc_plausible(unsigned char* p) {
 // sliced=false：游戏线程按需重建用——全速，会卡一下（只在缓存真失效时发生）。
 static void build_housecat_map(bool sliced) {
     if (InterlockedCompareExchange(&g_hcBusy, 1, 0) != 0) return;  // 别的线程正在建
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     unsigned long long vt = base + RVA_VT_HOUSECAT;
     unsigned char pat[8]; memcpy(pat, &vt, 8);
     HANDLE h = GetCurrentProcess();
@@ -3234,7 +5770,7 @@ static void build_housecat_map(bool sliced) {
 // world = [[[base+0x13FCB50]+0x18]+8]；0x987030(world,0x44A) 刷新；
 // store = *(world+0x20+0x44A*16)，Store{refcount@0,cap@8,count@0xC,data@0x10}。
 static bool build_housecat_map_ecs() {
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     __try {
         void* world = nullptr;
         if (g_lastDrawerThis) {   // 0xF0140 的路径：drawer+0x18 → Entity → +8 → world
@@ -3306,7 +5842,7 @@ static void* g_roomAddrs[32];
 static int g_roomCount = 0;
 static void* g_house = nullptr;
 static void enum_rooms_ecs() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     __try {
         void* world = nullptr;
         if (g_lastDrawerThis) {
@@ -3691,7 +6227,7 @@ static void load_live_tables() {
 // run[7..9] 不是技能（1007 只非空但名字与技能栏不符，曾导致 WitchHunt 假阳性）。
 static void rebuild_house_view() {
     if (InterlockedCompareExchange(&g_hcBusy, 1, 0) != 0) return;   // keeper 正在建表
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     void* game1 = base ? *(void**)(base + SLOT_GAME_PTR) : nullptr;
     void* catMap = game1 ? *(void**)((char*)game1 + 0x598) : nullptr;
     if (!catMap) catMap = g_catMapFromGame;   // 2026-12-08：game1 全局失效，用游戏调用缓存的 map 兜底
@@ -3862,7 +6398,7 @@ static DWORD WINAPI hc_keeper_thread(LPVOID) {
                 break;
             }
             __try {
-                unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+                unsigned long long base = (unsigned long long)hc_game_base();
                 void* game = *(void**)(base + SLOT_GAME_PTR);
                 long long day = game ? *(long long*)((char*)game + 0x580) : -1;
                 if (game && (game != lastGame || (lastDay >= 0 && day != lastDay))) {
@@ -3943,7 +6479,7 @@ static void select_cat(int key) {    logf("select: begin key=%d", key);
     if (!hc) hc = find_housecat(key, true);        // 没命中才重建表
     logf("select: hc=%p", hc);
     if (!hc) { logf("select: housecat key=%d not found", key); return; }
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     (void)base;
     // 2026-12-03：0xF1070（SelectCat）已验证安全；0xF1C80 崩在它写调用者栈（[rsp+0x50]/
     // [rsp+0x60]）。这里先调 SelectCat，再在本地大栈帧里调 0xF1C80（给它的写留空间）。
@@ -4175,7 +6711,7 @@ static void dump_lvlup_choices() {
 static void pick_lvlup(int index) {
     void* s = g_lvlupSelf;
     if (!s) { logf("lvlup: no self"); return; }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("lvlup: no base"); return; }
     struct { unsigned long long pad; void* screen; long long index; } ctx = {0, s, index};
     unsigned char r318 = 0;
@@ -4196,7 +6732,7 @@ static void pick_lvlup(int index) {
 // 入口读 0x318==1 直接返回（重发/关闭动画窗口不再 pick，也不傻等）。
 static void call_button(void* btn, const char* label, unsigned long long base);   // 前向（定义在后面）
 static void lvlup_finish(int index, int slot) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("lvlup_finish: no base"); return; }
     if (!g_lvlupSelf) { logf("lvlup_finish: no screen"); return; }
     // 2026-12-09 21:2x：场景过渡中不 pick——DoTransition 后立刻 pick 会碰到正在换/销毁的屏，
@@ -4221,7 +6757,8 @@ static void lvlup_finish(int index, int slot) {
     logf("lvlup_finish: pick %d 已发，等替换面板（帧回调 3s 超时，不阻塞）", index);
 }
 
-// 2026-12-09 21:0x：替换面板帧回调——newthing impl 非空 = 面板已建好 → 点 spellN；
+// 2026-12-11：替换面板帧回调——面板按钮（passiveN/spellN）是 pick 之后才创建的（born > g_lvlupWaitStart），
+// 用它区分选卡界面的同名按钮（猫属性面板，pick 前就在）。找 born 最新的那个点掉；
 // 3s 没出现就清等待（属性候选/界面已关）。在主线程（hook_frame）执行，call_button 安全。
 static void poll_lvlup_wait() {
     if (InterlockedCompareExchange(&g_lvlupWait, 1, 1) != 1) return;
@@ -4231,31 +6768,54 @@ static void poll_lvlup_wait() {
         logf("lvlup_finish: 3s 无替换面板（属性候选/界面已关），结束等待");
         return;
     }
-    void* nb = nullptr;
+    void* b = nullptr; DWORD best = 0;
     for (int i = 0; i < g_btnN && i < 48; i++) {
-        if (!strcmp(g_btnCache[i].name, "newthing") && g_btnCache[i].ptr) {
+        if (!g_btnCache[i].ptr) continue;
+        const char* nm = g_btnCache[i].name;
+        if (strncmp(nm, "passive", 7) && strncmp(nm, "spell", 5)) continue;
+        if (g_btnCache[i].born <= g_lvlupWaitStart) continue;   // pick 前建的 = 选卡界面按钮，不点
+        if (g_btnCache[i].born >= best) { best = g_btnCache[i].born; b = g_btnCache[i].ptr; }
+    }
+    if (!b) return;
+    InterlockedExchange(&g_lvlupWait, 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base) return;
+    logf("lvlup_finish: 替换面板按钮 %p（born=%lu）→ 点（帧回调）", b, best);
+    call_button(b, "replace", base);
+}
+
+// 2026-12-11：状态机 LEVELUP/replace 的消费者入口——点替换面板的槽按钮。
+// 面板按钮的可靠特征：+0xF0 impl 非空（选卡界面的同名按钮 impl 常为 0，点了无效）。
+// 顺序：指定 passive{slot} → spell{slot} → 任意 impl 非空的 passive/spell。
+static void lvlup_replace_click(int slot) {
+    unsigned long long base = (unsigned long long)(hc_game_base());
+    if (!base) { logf("lvlup_replace: no base"); return; }
+    char want_p[16], want_s[16];
+    _snprintf_s(want_p, sizeof want_p, _TRUNCATE, "passive%d", slot);
+    _snprintf_s(want_s, sizeof want_s, _TRUNCATE, "spell%d", slot);
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < g_btnN && i < 48; i++) {
+            if (!g_btnCache[i].ptr) continue;
+            const char* n = g_btnCache[i].name;
+            bool match;
+            if (pass == 0) match = !strcmp(n, want_p);
+            else if (pass == 1) match = !strcmp(n, want_s);
+            else match = !strncmp(n, "passive", 7) || !strncmp(n, "spell", 5);
+            if (!match) continue;
             void* impl = nullptr;
             mc::read_bytes((char*)g_btnCache[i].ptr + 0xF0, &impl, 8);
-            if (impl) { nb = g_btnCache[i].ptr; break; }
+            if (!impl) continue;
+            logf("lvlup_replace: click %s=%p (pass=%d slot=%d)", n, g_btnCache[i].ptr, pass, slot);
+            call_button(g_btnCache[i].ptr, n, base);
+            return;
         }
     }
-    if (!nb) return;
-    char want[16];
-    _snprintf_s(want, sizeof(want), _TRUNCATE, "spell%d", g_lvlupWaitSlot);
-    void* b = nullptr;
-    for (int i = 0; i < g_btnN && i < 48; i++)
-        if (!strcmp(g_btnCache[i].name, want)) { b = g_btnCache[i].ptr; break; }
-    InterlockedExchange(&g_lvlupWait, 0);
-    if (!b) { logf("lvlup_finish: 替换面板出现但无 %s", want); return; }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
-    if (!base) return;
-    logf("lvlup_finish: 替换面板 newthing=%p → 点 %s=%p（帧回调）", nb, want, b);
-    call_button(b, want, base);
+    logf("lvlup_replace: no panel btn (impl empty)");
 }
 static void* g_lvlApplyOrig = nullptr;   // 2026-12-08 21:2x：apply 0x398130 观测
 static void __fastcall hook_lvl_apply(void* screen, void* choice) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     logf("obs: lvlApply screen=%p choice=%p caller_rva=%llx", screen, choice,
          (ret && base) ? (unsigned long long)ret - base : 0);
     __try { ((void(__fastcall*)(void*, void*))g_lvlApplyOrig)(screen, choice); }
@@ -4266,7 +6826,7 @@ static void __fastcall hook_lvl_apply(void* screen, void* choice) {
 // 2026-12-08 1.2：Shop vtable 0xF31968 → **0xF37998**（RTTI）；TryBuy 0x7B2800（内点）→ 函数起点 **0x7B8370**。
 // 商品 vector Shop+0x60/0x68，stride 0xC0；冒险金币 [[base+0x14046C0]+0x188]（旧 0x13FE6C0/0x13FE6C0）。
 static void* scan_vtable_first(unsigned long long vt_rva) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return nullptr;
     unsigned long long vt = base + vt_rva;
     unsigned char pat[8]; memcpy(pat, &vt, 8);
@@ -4306,7 +6866,7 @@ static void* scan_vtable_first(unsigned long long vt_rva) {
 }
 
 static int read_adv_gold() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     unsigned long long gg = 0;
     int gold = 0;
     if (base && mc::read_bytes((void*)(base + 0x14046C0), &gg, 8) && gg)
@@ -4321,7 +6881,7 @@ static int read_adv_gold() {
 static void* g_shopCache = nullptr;
 static volatile LONG g_shopWant = 0;
 static void* find_shop() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (g_shopCache && base) {
         unsigned long long vp = 0;
         if (mc::read_bytes(g_shopCache, &vp, 8) && vp == base + 0xF37998) return g_shopCache;
@@ -4329,12 +6889,14 @@ static void* find_shop() {
     InterlockedExchange(&g_shopWant, 1);   // 后台扫，不在游戏线程阻塞
     return nullptr;
 }
+static void dump_shop();   // 2026-12-11：worker 扫完自动打印（否则一次 __shop__ 只显示 scanning，要发第二次）
 static DWORD WINAPI shop_worker(LPVOID) {
     while (true) {
         if (InterlockedExchange(&g_shopWant, 0)) {
             void* s = scan_vtable_first(0xF37998);   // 2026-12-08 1.2：Shop vtable（旧 0xF31968）
             if (s) g_shopCache = s;
             logf("shop: worker scan done=%p", s);
+            if (s) dump_shop();   // 扫完立刻把商品列表打出来
         }
         Sleep(30);
     }
@@ -4380,17 +6942,27 @@ static void shop_buy(int k) {
     mc::read_bytes((void*)(item + 8), &price, 4);
     mc::read_bytes((void*)(item + 0xC), &stock, 4);
     logf("shop: buy k=%d item=%p price=%d stock=%d gold=%d", k, (void*)item, price, stock, read_adv_gold());
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("shop: no base"); return; }
-    // 2026-12-08 19:17 真机校准：手动购买 hook 到真实调用 = 0x7B8370，rcx 指向栈上临时 {shop,item}
-    // （caller 0x7B8A02 `call [rax+0x10]`，hook 记录 a1={shop,item}、函数体 [rcx+8]=item、[item+8]=price 扣钱）。
-    // 旧写法 `(shop,item)` 两个参数崩在这里：形状不对。
+    // 2026-12-11 12:4x：改调完整购买入口 0x7B82C0(shop, item)——反汇编：
+    // 0x7B82C0 检查金币（不够显示提示）→ 栈上构造 ctx{cb,shop,item} → 调 0x7B8970(shop, item, &ctx)。
+    // 0x7B8970 按 item.type 分派：type=1 → 虚槽 [rax+0x10] = 0x7B8370 TryBuy；
+    // type=12（糖）→ 先 0x7BA280 触发「给猫升级」流程再 TryBuy。旧直调 0x7B8370 只做交易，
+    // 糖的升级效果因此被跳过（2026-12-11 12:25 真机：扣钱扣库存、升级没发生）。
+    // 旧 0x7B8370 路径保留为 fallback（0x7B82C0 fault 时）。
     struct { void* shop; void* item; } ctx = { shop, (void*)(unsigned long long)item };
     DWORD t0 = GetTickCount();
-    logf("shopbuy_v2: k=%d shop=%p item=%p price=%d stock=%d gold=%d", k, shop, (void*)item, price, stock, read_adv_gold());
-    __try { ((void(__fastcall*)(void*))(base + 0x7B8370))(&ctx); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { logf("shopbuy_v2: fault"); }
-    logf("shopbuy_v2: returned k=%d gold=%d took=%ums", k, read_adv_gold(), (unsigned)(GetTickCount() - t0));
+    int typ = 0; mc::read_bytes((void*)(unsigned long long)item, &typ, 4);
+    logf("shopbuy_v3: k=%d shop=%p item=%p type=%d price=%d stock=%d gold=%d", k, shop, (void*)(unsigned long long)item, typ, price, stock, read_adv_gold());
+    __try {
+        ((void(__fastcall*)(void*, void*))(base + 0x7B82C0))(shop, (void*)(unsigned long long)item);
+        logf("shopbuy_v3: ok via 0x7B82C0");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logf("shopbuy_v3: 0x7B82C0 fault -> fallback 0x7B8370");
+        __try { ((void(__fastcall*)(void*))(base + 0x7B8370))(&ctx); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logf("shopbuy_v3: fallback fault"); }
+    }
+    logf("shopbuy_v3: returned k=%d gold=%d took=%ums", k, read_adv_gold(), (unsigned)(GetTickCount() - t0));
 }
 
 // 2026-12-08：关闭暂停（0x299140；恢复）。已暂停时清 [this+0xB0]/[this+0xC0]。
@@ -4406,7 +6978,7 @@ static void resume_call(unsigned long long base) {
 
 // 2026-12-07：通用场景对象扫描/dump（事件/宝箱等）。
 static void* scan_vtable_raw(unsigned long long vt_rva) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return nullptr;
     unsigned long long vt = base + vt_rva;
     unsigned char pat[8]; memcpy(pat, &vt, 8);
@@ -4521,7 +7093,7 @@ static void drawer_state_call() {
 
 // 2026-12-07：扫场景所有 Character（随从/召唤物/猫/敌人）→ run dump 到日志。
 static void dump_units() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("units: no base"); return; }
     unsigned long long vt = base + 0xF40CD8;   // Character vptr（vtable 表头 0xF40CD0 + 8）
     unsigned char pat[8]; memcpy(pat, &vt, 8);
@@ -4570,13 +7142,13 @@ static void* g_worldEvent = nullptr;
 // 2026-12-09 状态机：WorldEvent 缓存仍有效（vptr 校验）。事件回收后 vptr 不匹配 → 不再判 EVENT。
 static bool ev_alive() {
     if (!g_worldEvent) return false;
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     unsigned long long vp = 0;
     return base && mc::read_bytes(g_worldEvent, &vp, 8) && vp == base + 0xF3D8D8;
 }
 static void* g_evNextBtn = nullptr;   // 2026-12-08 20:4x：「然后呢」按钮缓存（hook_btn_factory 写、hook_ev_init 清、__event_next_click__ 用）
 static void* scan_world_event(int wantStage) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return nullptr;
     unsigned long long vt = base + 0xF3D8D8;   // 2026-12-08 1.2：WorldEvent vptr（旧 0xF37898，RTTI 实测）
     unsigned char pat[8]; memcpy(pat, &vt, 8);
@@ -4820,7 +7392,7 @@ static DWORD WINAPI ev_find_thread(LPVOID) {
 
 // 2026-12-08 20:0x：优先用 hook 缓存的 WorldEvent（vptr 校验 + stage 校验），失效才全内存扫。
 static void* get_world_event(int wantStage) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (g_worldEvent && base) {
         unsigned long long vp = 0;
         mc::read_bytes(g_worldEvent, &vp, 8);
@@ -4855,7 +7427,7 @@ static void poll_pending_event() {
     void* ev = g_pendingApplyEv;
     if (!ev) return;
     g_pendingApplyEv = nullptr;
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return;
     __try {
         ((void(__fastcall*)(void*))(base + 0x93CBB0))(ev);   // 2026-12-08 1.2：ApplyOutcome 起点（旧 0x937070；旧内点 0x937180）
@@ -4881,7 +7453,7 @@ static void event_pick(int k) {
     read_string((const char*)opt, oname, sizeof(oname));
     logf("event: pick k=%d opt=%p name=%s", k, (void*)opt, oname);
     *(unsigned long long*)((char*)ev + 0x100) = opt;
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("event: no base"); return; }
     // 2026-12-08 1.2：调**函数起点** 0x93C380（旧 0x936840）。旧 0x936950 是函数内点（+0x110，
     // 指令 `mov eax,ebx`，依赖序言设置的寄存器）——直调必崩（2026-12-08 17:04 崩过）。
@@ -4949,7 +7521,7 @@ static void event_choose_native(int k) {
         b = nullptr;
         Sleep(20);   // 2026-12-09：事件切换时按钮重建等待（原 200ms，链事件多次会卡帧）
     }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (b && base) {
         logf("eventnat: click button -> %p（让 SWF 自己 roll）", b);
         call_button(b, "eventnat", base);
@@ -5062,7 +7634,7 @@ static void event_dump_text() {
 }
 // 只打有 RTTI 名（glaiel::*）的，过滤噪音。
 static void adv_dump() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     void* adv = nullptr;
     if (!base || !mc::read_bytes((void*)(base + 0x14046C0), &adv, 8) || !adv) { logf("advdump: no adv"); return; }
     logf("advdump: adv=%p gold=%d", adv, read_adv_gold());
@@ -5080,7 +7652,7 @@ static void event_dump_ev() {
     void* ev = get_world_event(-1);
     if (!ev) { logf("evdump: no event"); return; }
     logf("evdump: ev=%p", ev);
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     for (int off = 0; off < 0x300; off += 8) {
         void* p = nullptr;
         if (!mc::read_bytes((char*)ev + off, &p, 8) || !p) continue;
@@ -5117,7 +7689,7 @@ static void event_cat_scan() {
         logf("evcat: ev=%p entity=%p", ev, ent);
         scan_entity_cats(ent, "evcat");
     }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     void* adv = nullptr;
     if (base && mc::read_bytes((void*)(base + 0x14046C0), &adv, 8) && adv) {
         void* ent = nullptr;
@@ -5148,7 +7720,7 @@ static void event_pick3(int k) {
 static void* g_9c8a70Orig = nullptr;
 static void __fastcall hook_9c8a70(void* self) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     unsigned long long clo = 0;
     if (self) mc::read_bytes((char*)self + 0x98, &clo, 8);
     logf("obs: btn9c8a70 this=%p clo98=%p caller_rva=%llx", self, (void*)clo, (ret && base) ? (unsigned long long)ret - base : 0);
@@ -5160,7 +7732,7 @@ static void __fastcall hook_9c8a70(void* self) {
 static void* g_938dc0Orig = nullptr;
 static void __fastcall hook_938dc0(void* a1, void* a2, void* a3) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     logf("obs: btnCtor938dc0 a1=%p a2=%p a3=%p caller_rva=%llx", a1, a2, a3, (ret && base) ? (unsigned long long)ret - base : 0);
     __try { ((void(__fastcall*)(void*, void*, void*))g_938dc0Orig)(a1, a2, a3); }
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("obs: btnCtor fault"); }
@@ -5173,7 +7745,7 @@ static volatile LONG g_9b9ff0N = 0;
 static void __fastcall hook_9b9ff0(void* system, void* key, void* args, void* r9) {
     if (InterlockedIncrement(&g_9b9ff0N) <= 200) {
         void* ret = _ReturnAddress();
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         logf("obs: handler9b9ff0 sys=%p key=%p args=%p caller_rva=%llx", system, key, args, (ret && base) ? (unsigned long long)ret - base : 0);
     }
     __try { ((void(__fastcall*)(void*, void*, void*, void*))g_9b9ff0Orig)(system, key, args, r9); }
@@ -5190,7 +7762,7 @@ static void* g_doTransArgs = nullptr;   // DoTransition 的 args
 static void __fastcall hook_9b6bd0(void* ctx, void* nameStr, void* args, void* r9) {
     g_lastAvm2Ctx = ctx;
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     char nm[128] = {0};
     if (nameStr) {
         unsigned long long sz = 0;
@@ -5235,7 +7807,7 @@ static void event_pick_v2(int k) {
     if (!begin || k < 0 || k >= n) { logf("pickv2: k=%d invalid n=%lld", k, n); return; }
     unsigned long long opt = begin + (unsigned long long)k * 0xF0;
     *(unsigned long long*)((char*)ev + 0x100) = opt;   // 选中选项（与 __event_pick__ 同）
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     void* ctx = g_pickCtx ? g_pickCtx : g_lastAvm2Ctx;
     if (!base || !ctx) { logf("pickv2: no base/ctx (pickCtx=%p lastCtx=%p)", g_pickCtx, g_lastAvm2Ctx); return; }
     struct GStr16 { char buf[16]; unsigned long long size; unsigned long long cap; } s = {};
@@ -5268,7 +7840,7 @@ static void __fastcall hook_3aa740(void* self, void** nodePtr) {
     if (self) mc::read_bytes((char*)self + 8, &g_mapScreen, 8);
     if (nodePtr) mc::read_bytes((char*)nodePtr, &g_lastMapNode, 8);
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     logf("obs: nodeclick this=%p node=%p caller_rva=%llx", self, g_lastMapNode, (ret && base) ? (unsigned long long)ret - base : 0);
     __try { ((void(__fastcall*)(void*, void**))g_3aa740Orig)(self, nodePtr); }
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("obs: nodeclick fault"); }
@@ -5281,7 +7853,7 @@ static void __fastcall hook_3aa740(void* self, void** nodePtr) {
 static void* g_lastExitNode = nullptr;   // enter_node2 进 t=3 节点时缓存（hook_3a7800 补地图名用）
 static char  g_lastExitName[64] = {0};   // 进入前读到的出口名（EnterNode 会把它清空）
 static void enter_node2(int wantIdx = -1, bool force = false) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("enter2: no base"); return; }
     void* adv = nullptr;
     mc::read_bytes((char*)(base + 0x1402B50), &adv, 8);
@@ -5428,7 +8000,7 @@ static void event_next() {
 static void event_next_raw() {
     void* ev = get_world_event(-1);
     if (!ev) { logf("event: no instance"); return; }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("event: no base"); return; }
     char nm[64] = {0};
     unsigned long long sz = 0;
@@ -5473,7 +8045,7 @@ static void event_next_raw() {
 static void event_next_v2() {
     void* ev = get_world_event(-1);
     if (!ev) { logf("event: v2 no instance"); return; }
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("event: v2 no base"); return; }
     char nm[64] = {0};
     read_game_stdstring((unsigned char*)ev, 0x1A10, nm, sizeof(nm));
@@ -5556,7 +8128,7 @@ static void __fastcall hook_ev_init(void* self, const void* nameStr, bool arg) {
         // 2026-12-08 20:1x：从 EventScene(self) 的字段里找 WorldEvent*（vptr 0xF3D8D8）并缓存——
         // 替代 __event_pick__ 时全内存扫 2GB（上次就是缓存失效后扫了 7 秒，带鱼报卡顿）。
         if (self) {
-            unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+            unsigned long long base = (unsigned long long)(hc_game_base());
             for (int off = 0; off < 0x800; off += 8) {
                 void* p = nullptr;
                 if (!mc::read_bytes((char*)self + off, &p, 8) || !p) continue;
@@ -5575,7 +8147,7 @@ static void __fastcall hook_ev_init(void* self, const void* nameStr, bool arg) {
 static void* g_evSwOrig = nullptr;
 static void __fastcall hook_ev_switch(void* adv, const void* nameStr) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     __try {
         char nm[128] = {0};
         if (nameStr) {
@@ -5589,7 +8161,7 @@ static void __fastcall hook_ev_switch(void* adv, const void* nameStr) {
         logf("event: switch name=%s caller_rva=%llx", nm, (ret && base) ? (unsigned long long)ret - base : 0);
         // 2026-12-08 20:1x：从冒险管理器(adv)的字段里找 WorldEvent*（vptr 0xF3D8D8），缓存无扫描。
         if (adv) {
-            unsigned long long b2 = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+            unsigned long long b2 = (unsigned long long)(hc_game_base());
             for (int off = 0; off < 0x800; off += 8) {
                 void* p = nullptr;
                 if (!mc::read_bytes((char*)adv + off, &p, 8) || !p) continue;
@@ -5614,7 +8186,7 @@ static void* __fastcall hook_btn_factory(void* a1, void* a2, void* a3, void* a4)
     __try { w = ((void*(__fastcall*)(void*, void*, void*, void*))g_btnFactoryOrig)(a1, a2, a3, a4); }
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("evbtn: factory fault"); return nullptr; }
     if (w) {
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         void* clo = nullptr;
         if (mc::read_bytes((char*)w + 0x98, &clo, 8) && clo) {
             unsigned long long vt = 0; void* e = nullptr;
@@ -5630,7 +8202,7 @@ static void* __fastcall hook_btn_factory(void* a1, void* a2, void* a3, void* a4)
     return w;
 }
 static void event_next_click() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("next_click: no base"); return; }
     void* btn = g_evNextBtn;
     if (!btn) {
@@ -5666,7 +8238,7 @@ static void event_next_click() {
 static void* g_evRollOrig = nullptr;
 static void __fastcall hook_ev_roll(void* evt) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (evt) g_worldEvent = evt;   // 2026-12-08 20:0x：缓存 WorldEvent，替代全内存扫
     logf("obs: roll evt=%p caller_rva=%llx", evt, (ret && base) ? (unsigned long long)ret - base : 0);
     __try { ((void(__fastcall*)(void*))g_evRollOrig)(evt); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("obs: roll fault"); }
@@ -5674,7 +8246,7 @@ static void __fastcall hook_ev_roll(void* evt) {
 static void* g_evApplyOrig = nullptr;
 static void __fastcall hook_ev_apply(void* evt) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (evt) g_worldEvent = evt;   // 2026-12-08 20:0x：缓存 WorldEvent，替代全内存扫
     logf("obs: apply evt=%p caller_rva=%llx", evt, (ret && base) ? (unsigned long long)ret - base : 0);
     __try { ((void(__fastcall*)(void*))g_evApplyOrig)(evt); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("obs: apply fault"); }
@@ -5703,7 +8275,7 @@ static void __fastcall hook_ev_apply(void* evt) {
 static void* g_evNextBtnOrig = nullptr;
 static void __fastcall hook_ev_nextbtn(void* closure) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     void* evt = nullptr;
     mc::read_bytes((char*)closure + 8, &evt, 8);
     logf("obs: nextbtn closure=%p evt=%p caller_rva=%llx", closure, evt, (ret && base) ? (unsigned long long)ret - base : 0);
@@ -5714,7 +8286,7 @@ static void __fastcall hook_ev_nextbtn(void* closure) {
 static void* g_evNext2Orig = nullptr;
 static void __fastcall hook_ev_next2(void* closure) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     unsigned long long flag = 0; void* evt = nullptr; void* vt = nullptr;
     if (closure) {
         mc::read_bytes((char*)closure + 8, &flag, 8);
@@ -5752,7 +8324,7 @@ static void __fastcall hook_ev_next2(void* closure) {
 static void* g_evNameOrig = nullptr;
 static void* __fastcall hook_ev_name(void* adv, void* out, void* mode, void* node) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     char nm[64] = {0};
     if (node) read_game_stdstring((unsigned char*)node, 0x50, nm, sizeof(nm));
     logf("obs: name adv=%p node=%p node_name=%s caller_rva=%llx", adv, node, nm, (ret && base) ? (unsigned long long)ret - base : 0);
@@ -5771,7 +8343,7 @@ static void* __fastcall hook_ev_name(void* adv, void* out, void* mode, void* nod
 static void* g_enterNodeOrig = nullptr;
 static void __fastcall hook_enter_node(void* ms, void* node) {
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     int b1 = 0, b2 = 0;
     mc::read_bytes((char*)ms + 0x1E8, &b1, 1);
     mc::read_bytes((char*)ms + 0x4B0, &b2, 1);
@@ -5846,7 +8418,7 @@ static void __fastcall hook_exit_reg(void* sceneObj, void* comp, void* a3, void*
         xp = nullptr;
     }
     __except (xp = GetExceptionInformation(), EXCEPTION_EXECUTE_HANDLER) {
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         unsigned long long ea = 0, code = 0;
         if (xp && xp->ExceptionRecord) {
             code = xp->ExceptionRecord->ExceptionCode;
@@ -5882,7 +8454,7 @@ static void __fastcall hook_exit_fade(void* closure) {
 static void __fastcall hook_exit_settle(void* ms) {
     void* marker = nullptr; void* markerNode = nullptr; void* pending = nullptr; void* pendingNode = nullptr;
     void* ret = _ReturnAddress();
-    unsigned long long base = g_mj.GetGameBase ? (unsigned long long)g_mj.GetGameBase() : 0;
+    unsigned long long base = (unsigned long long)hc_game_base();
     if (ms) {
         mc::read_bytes((char*)ms + 0xA0, &marker, 8);
         mc::read_bytes((char*)ms + 0xA8, &pending, 8);
@@ -6147,7 +8719,7 @@ static void __fastcall hook_shop_try(void* a1, void* a2) {
         mc::read_bytes((char*)a1 + 8, &p2, 8);
         if (p2) mc::read_bytes((char*)p2 + 8, &amt, 4);
         void* ret = _ReturnAddress();
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         LONG n = InterlockedIncrement(&g_shopTryN);
         if (n <= 40)
             logf("shopbuy_hook: n=%ld caller_rva=%llx a1=%p a2=%p p1=%p p2=%p amt=%d", n,
@@ -6166,7 +8738,7 @@ static void __fastcall hook_lvlup_pick(void* a1, void* a2) {
         mc::read_bytes((char*)a1 + 8, &p2, 8);
         if (p2) { mc::read_bytes((char*)p2 + 0x20, &q20, 8); mc::read_bytes((char*)p2 + 0x28, &q28, 8); }
         void* ret = _ReturnAddress();
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         LONG n = InterlockedIncrement(&g_lvlupPickN);
         if (n <= 40)
             logf("lvluppick_hook: n=%ld caller_rva=%llx a1=%p a2=%p p1=%p p2=%p q20=%p q28=%p", n,
@@ -6190,7 +8762,7 @@ static char __fastcall hook_pre780(void* ms) {
         if (a8) mc::read_bytes((char*)a8 + 0x50, &sA58, 8);
     }
     void* ret = _ReturnAddress();
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     LONG n = InterlockedIncrement(&g_pre780N);
     char al = 0;
     __try { if (g_pre780Orig) al = ((char(__fastcall*)(void*))g_pre780Orig)(ms); }
@@ -6218,7 +8790,7 @@ static void* g_panelOrig = nullptr;
 static void* g_hoverRoomPanel = nullptr;
 static void __fastcall hook_room_panel(void* house, void* room) {
     __try {
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         if (room && base && *(unsigned long long*)room == base + 0xF2AB80 &&
             *(unsigned char*)((char*)room + 0x61) != 0) {
             g_hoverRoomPanel = room;
@@ -6238,7 +8810,7 @@ static void* g_stwOrig = nullptr;
 static void __fastcall hook_stw(void* self, void* out) {
     ((void(__fastcall*)(void*, void*))g_stwOrig)(self, out);
     __try {
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         if ((uintptr_t)_ReturnAddress() == base + 0x1EE627) {   // 只认 House::update 里那次调用
             g_mouseWorldX = *(double*)out;
             g_mouseWorldY = *((double*)out + 1);
@@ -6248,7 +8820,7 @@ static void __fastcall hook_stw(void* self, void* out) {
 
 // 鼠标悬停的房间：鼠标世界坐标 + 房间 AABB（Transform+0x80/+0x88, grid+0xF0/+0xF4）。
 void* house_hover_room() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) return nullptr;
     // 优先用 0x1ECBE0 抓到的「面板显示的房间」（在所有门之后，最可靠）。
     if (g_hoverRoomPanel) {
@@ -6378,7 +8950,7 @@ static void menu_slot2_call(unsigned long long base, int idx) {
 // 2026-12-08：Button::Click(0x9A0080) 单独入口（关抽屉时对 openclose 按钮先试它）。
 static void click8_call(void* btn, int idx) {
     if (!btn) return;
-    unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+    unsigned long long base = (unsigned long long)hc_game_base();
     __try { ((void(__fastcall*)(void*))(base + 0x9A0080))(btn); logf("click8[%d]: ok", idx); }
     __except (EXCEPTION_EXECUTE_HANDLER) { logf("click8[%d]: fault", idx); }
 }
@@ -6428,7 +9000,7 @@ static void call_click_full(void* btn, unsigned long long base) {
 // 2026-12-08：退出商店 = 点「走了」按钮（名字 'exit'，0x99D650 创建时缓存）。
 // 带鱼指认：商店里不是 Esc，是「走了」。按钮点击走 call_button（+0x130 回调优先，退回 0x9A0080）。
 static void shop_exit() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("shop_exit: no base"); return; }
     Sleep(600);   // 2026-12-08 20:2x：等界面按钮重建（hook 更新缓存），避免点到旧对象
     if (!g_shopExitBtn) { logf("shop_exit: no button captured (open shop first)"); return; }
@@ -6439,7 +9011,7 @@ static void shop_exit() {
 // 2026-12-08 19:5x：宝箱「chest」按钮 / 事件结果「skip」按钮——与 shop_exit 同法。
 // 带鱼要求：这些操作列入自动化清单，走调用不模拟点击。
 static void open_chest() {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("chest: no base"); return; }
     Sleep(600);   // 2026-12-08 20:2x：等界面按钮重建（hook 更新缓存）
     if (!g_chestBtn) { logf("chest: no button captured (enter treasure first)"); return; }
@@ -6447,7 +9019,7 @@ static void open_chest() {
     call_button(g_chestBtn, "chest", base);
 }
 static void event_skip(int waitMs) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("event_skip: no base"); return; }
     if (waitMs > 0) Sleep(waitMs);   // 2026-12-09：等待可配（event_auto 传 0，自己等 1.5s；手动默认 600）
     if (!g_skipBtn) { logf("event_skip: no button captured (open event result first)"); return; }
@@ -6457,7 +9029,7 @@ static void event_skip(int waitMs) {
 
 // 2026-12-08 19:5x：选事件选项 = 点 choiceN 按钮（与手动点击同一路径，SWF 自己走 roll/apply，不重复调）。
 static void event_choose(int i) {
-    unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+    unsigned long long base = (unsigned long long)(hc_game_base());
     if (!base) { logf("event_choose: no base"); return; }
     if (i < 0 || i >= 8 || !g_choiceBtns[i]) { logf("event_choose: no button %d (count=%d)", i, g_choiceBtnCount); return; }
     logf("event_choose: btn[%d]=%p", i, g_choiceBtns[i]);
@@ -6504,7 +9076,12 @@ static bool det_map(char* sub, size_t n) {
     return true;
 }
 static bool det_levelup(char* sub, size_t n) {
-    _snprintf_s(sub, n, _TRUNCATE, "%s", g_lvlupSelf ? "choose" : "?");
+    if (!g_lvlupSelf) { _snprintf_s(sub, n, _TRUNCATE, "?"); return true; }
+    // 2026-12-11：LEVELUP 分两态——choose = 选卡界面（0x318=0）；replace = 已应用、替换面板
+    // （0x318=1；不管升级是事件/糖/战斗引起的，只看状态）。面板本身按钮 passiveN/spellN 由消费者点。
+    unsigned char applied = 0;
+    mc::read_bytes((char*)g_lvlupSelf + 0x318, &applied, 1);
+    _snprintf_s(sub, n, _TRUNCATE, "%s", applied ? "replace" : "choose");
     return true;
 }
 static bool det_shop(char* sub, size_t n) {
@@ -6515,6 +9092,20 @@ static bool det_home(char* sub, size_t n) {
     _snprintf_s(sub, n, _TRUNCATE, "%s", g_house ? "view" : "?");
     return true;
 }
+// 2026-12-09 22:4x：BATTLE 检测器 v1（只读）——谁在行动。
+// g_tc 由 hook_nextturn 缓存；TC_CurActor = 当前回合单位，team==1 是我方。
+// actions 保持空（设计 §5：BATTLE 只读）。判据依赖 scene==BATTLE（g_battleActive）。
+static bool det_battle(char* sub, size_t n) {
+    const char* s = "wait";
+    __try {
+        if (g_tc) {
+            const void* actor = (const void*)rdp(g_tc, off::TC_CurActor);
+            if (actor && (int)rdv<short>(actor, off::Ch_Team, -1) == 1) s = "turn";
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    _snprintf_s(sub, n, _TRUNCATE, "%s", s);
+    return true;
+}
 
 struct Detector { const char* id; const char* scene; DetProbe probe; };
 static const Detector g_detectors[] = {
@@ -6523,6 +9114,7 @@ static const Detector g_detectors[] = {
     { "levelup", "LEVELUP", det_levelup },
     { "shop",    "SHOP",    det_shop },
     { "home",    "HOME",    det_home },
+    { "battle",  "BATTLE",  det_battle },
 };
 
 static void det_sub(char* sub, size_t n, const char* sc) {
@@ -6547,15 +9139,19 @@ static void state_report(bool quiet) {
         else if (!strcmp(sub, "settled")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "event_skip");
         else _snprintf_s(acts, sizeof acts, _TRUNCATE, "event_choose_native");
     } else if (!strcmp(sc, "MAP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "enter_node2,map_refresh");
-    else if (!strcmp(sc, "LEVELUP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "lvlup_pick,lvlup_finish");
+    else if (!strcmp(sc, "LEVELUP")) {
+        if (!strcmp(sub, "replace")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "btn passiveN,btn spellN");
+        else _snprintf_s(acts, sizeof acts, _TRUNCATE, "lvlup_pick,lvlup_finish");
+    }
     else if (!strcmp(sc, "SHOP")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "shop_buy,shop_exit");
     else if (!strcmp(sc, "HOME")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "house_view,close_drawer");
     else if (!strcmp(sc, "MENU")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "menu_cb");
     else if (!strcmp(sc, "SAVESEL")) _snprintf_s(acts, sizeof acts, _TRUNCATE, "menu_slot2");
     char ex[900];
+    long long nowEpoch = (long long)time(nullptr);   // 2026-12-11：心跳时间戳（外部据此判断游戏是否在跑）
     _snprintf_s(ex, sizeof ex, _TRUNCATE,
-        "{\"scene\":\"%s\",\"sub\":\"%s\",\"paused\":%d,\"transitioning\":%d,\"next\":%d,\"actions\":\"%s\"}",
-        sc, sub, paused, transitioning, g_stateNext, acts);
+        "{\"scene\":\"%s\",\"sub\":\"%s\",\"paused\":%d,\"transitioning\":%d,\"next\":%d,\"actions\":\"%s\",\"t\":%lld}",
+        sc, sub, paused, transitioning, g_stateNext, acts, nowEpoch);
     static char lastJson[900] = {0};
     if (strcmp(lastJson, ex) != 0) {   // 2026-12-09：内容不变不写（写盘 = 状态变化时）
         memcpy(lastJson, ex, sizeof(lastJson));
@@ -6570,27 +9166,54 @@ static bool is_ui_op_cmd(const char* c) {
     return !strcmp(c, "__btn__") || !strcmp(c, "__btn_full__") ||
            !strcmp(c, "__event_choose_native__") || !strcmp(c, "__event_skip__") ||
            !strcmp(c, "__event_next_click__") || !strcmp(c, "__lvlup_pick__") ||
-           !strcmp(c, "__lvlup_finish__") || !strcmp(c, "__chest_open__") ||
+           !strcmp(c, "__lvlup_finish__") || !strcmp(c, "__lvlup_replace__") ||
+           !strcmp(c, "__chest_open__") ||
            !strcmp(c, "__shop_buy__") || !strcmp(c, "__shop_exit__");
 }
 static volatile LONG g_pollBusy = 0;
+// 2026-12-10：poll_console_cmd 里有 PollBusyGuard（对象展开），函数内不能直接 __try（C2712）；
+// 把 SEH 读取包成独立函数。
+static bool read_mem_seh(void* addr, unsigned char* buf, size_t n) {
+    __try { mc::read_bytes(addr, buf, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 struct PollBusyGuard {
     volatile LONG* p; bool ok;
     explicit PollBusyGuard(volatile LONG* q) : p(q), ok(InterlockedCompareExchange(q, 1, 0) == 0) {}
     ~PollBusyGuard() { if (ok) InterlockedExchange(p, 0); }
 };
 static void poll_console_cmd() {
+// 2026-12-12：soft_reset 观察窗——每 100ms 记 scene，定位过场动画开始的时刻。
+    if (g_softWatchUntil) {
+        unsigned long n = GetTickCount();
+        if (n < g_softWatchUntil) {
+            static unsigned long swLast = 0;
+            if (n - swLast >= 100) {
+                swLast = n;
+                logf("softwatch: scene=%s trans=%d", scene_now(), g_tickSceneChange ? 1 : 0);
+            }
+        } else {
+            g_softWatchUntil = 0;
+        }
+    }
+// 2026-12-12：fuzz 轮次结束 → 不再重载（观测证实游戏自己每轮调 0x36F760 装场）。
+// 保留日志/打点；reload 分支禁用。
+    if (false && g_reloadPending && g_reloadArmed && g_loadLevel[0]) {
+        if (++g_restartDelay >= 4) {
+            g_reloadPending = 0;
+            g_restartDelay = 0;
+            logf("reload: 0x8B7450 act=%p ctx=%p lvl=%s", g_loadAct, g_loadCtx, g_loadLevel);
+            std::string lv(g_loadLevel);
+            call_8b7450_guarded(g_loadAct, g_loadCtx, &lv);
+        }
+    }
     // 2026-12-08：三个 hook（FrameBegin / 抽屉 / cinfo）都会调这里，无锁并发会让同一命令执行两次
     // （进存档「点槽」触发两次的根因）。用原子忙标志互斥。
     PollBusyGuard busyGuard(&g_pollBusy);
     if (!busyGuard.ok) return;
     if (g_cmdInFlight) return;
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExA(CONSOLE_CMD_FILE, GetFileExInfoStandard, &fad)) return;
-    if (fad.ftLastWriteTime.dwLowDateTime == g_cmdMtime.dwLowDateTime &&
-        fad.ftLastWriteTime.dwHighDateTime == g_cmdMtime.dwHighDateTime) return;
-    logf("poll: mtime changed, exec");
-    g_cmdMtime = fad.ftLastWriteTime;
+    // 2026-12-11：去掉 mtime 去重——实测命令写入的 mtime 与基线相同（或属性读取异常）时 poll 直接跳过、
+    // 连日志都没有（进战斗后 brain_set/mode 丢失的根因）。改为「读内容非空就执行，读完立即清空」。
     char lines[16][2048];
     int ln = 0;
     FILE* f = nullptr;
@@ -6604,14 +9227,12 @@ static void poll_console_cmd() {
         fclose(f);
     }
     // 2026-12-08：读完立即清空命令文件——修「进存档点槽触发两次」（Send-Cmd 双写导致同一命令执行两次）。
-    // 同时更新 mtime 基线，免得清空动作被当成一条新命令。
     {
         FILE* fw = nullptr;
         if (fopen_s(&fw, CONSOLE_CMD_FILE, "w") == 0 && fw) fclose(fw);
-        WIN32_FILE_ATTRIBUTE_DATA fad2;
-        if (GetFileAttributesExA(CONSOLE_CMD_FILE, GetFileExInfoStandard, &fad2)) g_cmdMtime = fad2.ftLastWriteTime;
     }
     if (!ln) return;
+    logf("poll: exec %s", lines[0]);
     // 2026-12-09 21:3x：场景过渡中跳过 UI 操作类命令（防 pick/点按钮碰到换屏中的对象）。
     if (g_tickSceneChange && GetTickCount() - g_tickSceneChange <= 500 && is_ui_op_cmd(lines[0])) {
         logf("cmd: %s skipped (scene transitioning)", lines[0]);
@@ -6674,6 +9295,40 @@ static void poll_console_cmd() {
         state_report(false);
         return;
     }
+    // 2026-12-10 回合数探索：dump TurnControl 前 0x300 字节，跨回合对比找 round 字段
+    if (!strcmp(lines[0], "__dump_tc__")) {
+        void* tc = g_tc;
+        if (!tc) { logf("dump_tc: no TurnControl"); return; }
+        static unsigned char buf[0x300];
+        if (!read_mem_seh(tc, buf, sizeof(buf))) { logf("dump_tc: read fault"); return; }
+        const char* path = mp("run\\dump_tc.bin");
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") == 0 && f) {
+            fwrite(buf, 1, sizeof(buf), f);
+            fclose(f);
+            logf("dump_tc: wrote %s tc=%p", path, tc);
+        } else {
+            logf("dump_tc: open failed");
+        }
+        return;
+    }
+    // 2026-12-09 队伍数据探索：dump MapScreen 对象前 0x1000 字节，离线找队伍列表/猫指针
+    if (!strcmp(lines[0], "__dumpmap__")) {
+        void* ms = g_mapScreen;
+        if (!ms) { logf("dumpmap: no map screen"); return; }
+        static unsigned char buf[0x1000];
+        if (!read_mem_seh(ms, buf, sizeof(buf))) { logf("dumpmap: read fault"); return; }
+        const char* path = mp("run\\dump_map.bin");
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") == 0 && f) {
+            fwrite(buf, 1, sizeof(buf), f);
+            fclose(f);
+            logf("dumpmap: wrote %s ms=%p", path, ms);
+        } else {
+            logf("dumpmap: open failed");
+        }
+        return;
+    }
     if (!strcmp(lines[0], "__equip_map__")) {
         char itemId[64] = {0};
         if (lines[1][0]) sscanf_s(lines[1], "%63s", itemId, (unsigned)sizeof(itemId));
@@ -6712,18 +9367,18 @@ static void poll_console_cmd() {
         return;
     }
     if (!strcmp(lines[0], "__click_last__")) {   // 2026-12-08：按「最近被点击的按钮」（带鱼点 ≪ 后调它）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("click_last: btn=%p", g_click80Btn);
         call_button(g_click80Btn, "last80", base);
         return;
     }
     if (!strcmp(lines[0], "__hide_drawer__")) {   // 2026-12-08：直接隐藏抽屉（清选中 + 0x51=0）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         hide_drawer_call(base);
         return;
     }
     if (!strcmp(lines[0], "__close_drawer__")) {   // 2026-12-08：点抽屉的「≪」（openclose 按钮）关抽屉
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("close_drawer: cnt=%d", g_openCloseCnt);
         for (int i = 0; i < g_openCloseCnt; ++i) {
             logf("close_drawer: try [%d] btn=%p", i, g_openCloseBtns[i]);
@@ -6733,7 +9388,7 @@ static void poll_console_cmd() {
         return;
     }
     if (!strcmp(lines[0], "__drop_drawer__")) {   // 2026-12-08：关闭猫抽屉（0xF1C80(drawer,null,1)）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         drop_drawer_call(base);
         return;
     }
@@ -6772,6 +9427,13 @@ static void poll_console_cmd() {
         lvlup_finish(idx, slot);
         return;
     }
+    if (!strcmp(lines[0], "__lvlup_replace__")) {   // 2026-12-11：LEVELUP/replace 状态消费者——点替换面板槽按钮
+        int slot = 0;
+        if (lines[1][0]) sscanf_s(lines[1], "%d", &slot);
+        lvlup_replace_click(slot);
+        return;
+    }
+    if (battle_ai_cmd(lines[0], lines, ln)) return;   // 2026-12-11：战场 AI / 托管命令集中分发
     if (!strcmp(lines[0], "__shop__")) {
         dump_shop();
         return;
@@ -6863,7 +9525,7 @@ static void poll_console_cmd() {
         for (int i = 0; i < g_btnN; i++) if (!strcmp(g_btnCache[i].name, want)) { b = g_btnCache[i].ptr; break; }
         logf("btn: want=%s -> %p (cache n=%d)", want, b, g_btnN);
         if (b) {
-            unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+            unsigned long long base = (unsigned long long)(hc_game_base());
             call_button(b, want, base);
         } else logf("btn: no cached button named '%s'", want);
         return;
@@ -6875,7 +9537,7 @@ static void poll_console_cmd() {
         void* b = nullptr;
         for (int i = 0; i < g_btnN; i++) if (!strcmp(g_btnCache[i].name, want)) { b = g_btnCache[i].ptr; break; }
         if (!b) { logf("btnfull: no cached button named '%s'", want); return; }
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         void* cb = *(void**)((char*)b + 0x98);
         logf("btnfull: want=%s -> %p cb98=%p -> 0x9CE600", want, b, cb);
         call_click_full(b, base);
@@ -6899,13 +9561,13 @@ static void poll_console_cmd() {
         int i = 0;
         if (lines[1][0]) sscanf_s(lines[1], "%d", &i);
         if (i < 0 || i >= g_anonN || !g_anonBtns[i]) { logf("anon: no %d (n=%d)", i, g_anonN); return; }
-        unsigned long long base = (unsigned long long)(g_mj.GetGameBase ? g_mj.GetGameBase() : 0);
+        unsigned long long base = (unsigned long long)(hc_game_base());
         logf("anon: click [%d] -> %p", i, g_anonBtns[i]);
         call_button(g_anonBtns[i], "anon", base);
         return;
     }
     if (!strcmp(lines[0], "__pause__")) {   // 2026-12-08：程序化暂停（0x298EE0）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("pause: start");
         pause_call(base);
         return;
@@ -6918,12 +9580,12 @@ static void poll_console_cmd() {
         return;
     }
     if (!strcmp(lines[0], "__resume__")) {   // 2026-12-08：关闭暂停（0x299140；恢复）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         resume_call(base);
         return;
     }
     if (!strcmp(lines[0], "__pause_menu__")) {   // 2026-12-08：按暂停菜单按钮（resume/menu/desktop）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         const char* w = lines[1];
         void* btn = nullptr;
         if (!strcmp(w, "resume")) btn = g_pauseResumeBtn;
@@ -6941,13 +9603,13 @@ static void poll_console_cmd() {
         return;
     }
     if (!strcmp(lines[0], "__menu_goto__")) {   // 2026-12-08：调 0x1C6980（lambda 里创建组件）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("menu_goto: start");
         menu_goto_call(base);
         return;
     }
     if (!strcmp(lines[0], "__menu_slot__")) {   // 2026-12-08：存档选择页点槽 3（bounds2）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("menu_slot: start");
         menu_slot_call(base);
         return;
@@ -6959,25 +9621,25 @@ static void poll_console_cmd() {
     if (!strcmp(lines[0], "__menu_slot2__")) {   // 2026-12-08：程序化点槽（0x1C2ED0(&{saveSel, idx})）
         int idx = 2;
         if (lines[1][0]) sscanf_s(lines[1], "%d", &idx);
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         menu_slot2_call(base, idx);
         return;
     }
     if (!strcmp(lines[0], "__menu_cb__")) {   // 2026-12-08：调 btn_play 的 lambda 回调（_Do_call）
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         logf("menu_cb: start");
         menu_cb_call(base);
         return;
     }
     if (!strcmp(lines[0], "__menu_factory__")) {   // 2026-12-08：用缓存的 factory 参数调 0x1C7340
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         if (!g_menuFacRcx) { logf("menu_factory: no cached params"); return; }
         logf("menu_factory: call 0x1C7340 rcx=%p r8=%p r9=%p", g_menuFacRcx, g_menuFacR8, (void*)g_menuFacR9);
         menu_factory_call(base);
         return;
     }
     if (!strcmp(lines[0], "__menu_init__")) {   // 2026-12-08：复现「点开始」→ 创建 SaveSelection
-        unsigned long long base = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long base = (unsigned long long)hc_game_base();
         if (!g_menuInitRcx) { logf("menu_init: no cached params (click 开始 once first)"); return; }
         logf("menu_init: call 0x1C4910 rcx=%p rdx=%p", g_menuInitRcx, g_menuInitRdx);
         menu_init_call(base);
@@ -7330,7 +9992,7 @@ static void __fastcall hook_cat_info(void* self, void* a2, void* a3, void* a4) {
         bool fresh = self != g_lastInfoThis;
         g_lastInfoThis = self;
         uintptr_t ret = (uintptr_t)_ReturnAddress();
-        unsigned long long gbase = (unsigned long long)g_mj.GetGameBase();
+        unsigned long long gbase = (unsigned long long)hc_game_base();
         logf("cinfo n=%ld self=%p a2=%p a3=%p a4=%p fresh=%d ret=0x%llX rva=0x%llX",
              n, self, a2, a3, a4, (int)fresh,
              (unsigned long long)ret, gbase ? (unsigned long long)(ret - gbase) : 0ULL);
@@ -7656,42 +10318,109 @@ static int install_verified(const char* name, UINT_PTR rva, void* fn, void** ori
              pv_in_func(rva) ? ", inside function" : "");
         return 0;
     }
-    int h = g_mj.InstallHook(rva, 0, fn, orig, 100, OWNER);
+    int h = hc_install(rva, 0, fn, orig, 100, OWNER);
     logf("hook %s rva=0x%llX ok=%d", name, (unsigned long long)rva, h);
     return h;
 }
 
 static DWORD WINAPI init_thread(LPVOID) {
     Sleep(1500);
-    if (!MJ_Require(OWNER) || !MJ_Resolve(&g_mj)) { logf("Mewjector v3 missing"); return 0; }
-    logf("init begin owner=%s base=0x%llX", OWNER, (unsigned long long)g_mj.GetGameBase());
+    if (!hc_init()) { logf("hook backend init failed (no usable hook backend)"); return 0; }
+    logf("init begin owner=%s base=0x%llX backend=%s", OWNER, (unsigned long long)hc_game_base(), hc_backend());
+    if (hc_backend_reason()[0]) logf("hook backend fallback: %s", hc_backend_reason());
     read_ini();
+    host_load_config();   // 2026-12-11：恢复托管开关/名单（run\host_config.json）
+    weight_over_load();   // 2026-12-11：恢复两级权重偏好（run\host_weights.txt）
     {
-        // 启动时把当前命令文件的时间戳记为已处理，避免重放上次遗留的命令
-        WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (GetFileAttributesExA(CONSOLE_CMD_FILE, GetFileExInfoStandard, &fad))
-            g_cmdMtime = fad.ftLastWriteTime;
+        // 2026-12-11：启动时清空命令文件，避免重放遗留命令（不再依赖 mtime 去重）。
+        FILE* fw = nullptr;
+        if (fopen_s(&fw, CONSOLE_CMD_FILE, "w") == 0 && fw) fclose(fw);
     }
 
     int hTurn = 0, hFrame = 0;
     // 2026-12-03（1.2）：RVA 已重定位（证据 notes/mewgenics/1.2-hooks.md），
     // 战斗三件套 + console 恢复安装；命令泵仍挂 CatDrawer update（见 hook_cat_drawer）。
     if (g_turnOn) {
-        hTurn = g_mj.InstallHook(RVA_NEXT_TURN, 0, (void*)&hook_nextturn, (void**)&g_nextTurnOrig, 100, OWNER);
+        hTurn = hc_install(RVA_NEXT_TURN, 0, (void*)&hook_nextturn, (void**)&g_nextTurnOrig, 100, OWNER);
         logf("hook NextTurn rva=0x%llX ok=%d", (unsigned long long)RVA_NEXT_TURN, hTurn);
     }
     // FrameBegin 1.2 = 0x9D65A0：命令泵挂这里（每 15 帧 poll 一次），冒险中也能执行。
-    hFrame = g_mj.InstallHook(RVA_FRAME_BEGIN, 0, (void*)&hook_frame, (void**)&g_frameOrig, 100, OWNER);
+    hFrame = hc_install(RVA_FRAME_BEGIN, 0, (void*)&hook_frame, (void**)&g_frameOrig, 100, OWNER);
     logf("hook FrameBegin rva=0x%llX ok=%d", (unsigned long long)RVA_FRAME_BEGIN, hFrame);
     int hApply = 0;
-    hApply = g_mj.InstallHook(RVA_APPLY, 0, (void*)&hook_apply, (void**)&g_applyOrig, 100, OWNER);
+    hApply = hc_install(RVA_APPLY, 0, (void*)&hook_apply, (void**)&g_applyOrig, 100, OWNER);
     logf("hook ApplyTurnAction rva=0x%llX ok=%d", (unsigned long long)RVA_APPLY, hApply);
+    // 2026-12-11：AI 决策观测（Brain::GetChoice）。EA 表函数只能入口 detour；GetChoice 有 EH，入口 16 字节无 rip-relative，可搬。
+    int hBrainChoice = install_verified("hBrainChoice", 0x13DA70, (void*)&hook_brain_getchoice, (void**)&g_brainChoiceOrig);
+    (void)hBrainChoice;
+    // 2026-12-11：回合开始刷新 0x13D230（托管中面板同步 + 自动托管状态机记录行动者）。
+    int hUiSync = install_verified("hUiSync", 0x13D230, (void*)&hook_13d230, (void**)&g_13d230Orig);
+    (void)hUiSync;
+    int hFocus = install_verified("hFocus", 0x8C1D40, (void*)&hook_8c1d40, (void**)&g_8c1d40Orig);
+    {   // 2026-12-12：fuzz/stress 收尾崩溃修复（0x3728F0 列表 NULL 槽）
+        int hSweep = install_verified("hTestSweep", 0x3728F0, (void*)&hook_test_sweep, (void**)&g_testSweepOrig);
+        (void)hSweep;
+    }
+    {   // 2026-12-12：捕获 DebugConsole（0x98C920 系统注册）
+        int hSysReg = install_verified("hSysReg", 0x98C920, (void*)&hook_sys_register, (void**)&g_sysRegOrig);
+        (void)hSysReg;
+    }
+    {   // 2026-12-12：观察 ExecuteCommand 实际进入（验证 __exec__）
+        int hExecCmd = install_verified("hExecCmd", 0xA37A90, (void*)&hook_exec_cmd, (void**)&g_execCmdOrig);
+        (void)hExecCmd;
+    }
+    {   // 2026-12-12：GetChoice 外层入口——换脑（AI 驱动，抢跑修复）
+        int hGc2 = install_verified("hGc2", 0x13D3D0, (void*)&hook_getchoice_outer, (void**)&g_gcOuterOrig);
+        (void)hGc2;
+    }
+    {   // 2026-12-12：轮次收尾——fuzz 每轮结束重载
+        int hRoundEnd = install_verified("hRoundEnd", 0x37F6B0, (void*)&hook_round_end, (void**)&g_roundEndOrig);
+        (void)hRoundEnd;
+    }
+    {   // 2026-12-12：每轮重载参数抓取（0x387900）——已确认多余（游戏自己每轮装场），不安装
+        // int hAct = install_verified("h387900", 0x387900, (void*)&hook_387900, (void**)&g_387900Orig);
+        (void)0;
+    }
+    {   // 2026-12-12 观测：0x378BB0 系统对象（名单 [obj+0x668] 的来源）
+        int hSys = install_verified("h378BB0", 0x378BB0, (void*)&hook_378bb0, (void**)&g_378bb0Orig);
+        (void)hSys;
+    }
+    {   // 2026-12-12 观测：0x36F760 装场调用计数（决定重载是否多余）
+        int h36 = install_verified("h36F760", 0x36F760, (void*)&hook_36f760, (void**)&g_36f760Orig);
+        (void)h36;
+    }
+    {   // 2026-12-13：装场队列观测（0x3D3C60 填充者 / 0x371D30 消费者，只读）
+        int h3d = install_verified("h3D3C60", 0x3D3C60, (void*)&hook_3d3c60, (void**)&g_3d3c60Orig);
+        int h37 = install_verified("h371D30", 0x371D30, (void*)&hook_371d30, (void**)&g_371d30Orig);
+        int hb140 = install_verified("h37B140", 0x37B140, (void*)&hook_37b140, (void**)&g_37b140Orig);
+        int hb090 = install_verified("h371090", 0x371090, (void*)&hook_371090, (void**)&g_371090Orig);
+        int hq98 = 0;   // 2026-12-13：0x98AAD0 是内存分配器，hook 它危险——不装
+        (void)h3d; (void)h37; (void)hb140; (void)hb090; (void)hq98;
+    }
+    {   // 2026-12-12：fuzz 速度节流（0x373180，测试模式下每动作 Sleep）
+        int h37 = install_verified("h373180", 0x373180, (void*)&hook_373180, (void**)&g_373180Orig);
+        (void)h37;
+    }
+    {   // 2026-12-12：Character 析构（0x37C830）——测试期不销毁（防尸体被摧毁后永久消失）
+        int hDt = install_verified("hCharDtor", 0x37C830, (void*)&hook_char_dtor, (void**)&g_charDtorOrig);
+        (void)hDt;
+    }
+    {   // 2026-12-12：后台扫描 console 对象（避免首次 __exec__ 卡 ~10 秒）
+        if (!g_debugConsole && !g_scanRunning) {
+            g_scanRunning = 1;
+            CreateThread(nullptr, 0, scan_console_thread, nullptr, 0, nullptr);
+        }
+    }
+    // 2026-12-12：hTestRound（0x37DEB0 第二轮拦截）已撤——真机验证：直接 ret 会让外层继续执行到
+    // 无效状态（0x98CAA0 引用计数悬空 / 0x37DCA8），两种模式都在挡后 0.1s 崩。测试模式收尾不完整，
+    // 不修第二轮；第一轮完整跑完后按「一场一重启」使用。
+    (void)hFocus;
     int hDmg = install_verified("hDmg", RVA_RECEIVE_DMG, (void*)&hook_damage, (void**)&g_dmgOrig);
     int hCon = 0;
     // Console 1.2 候选 = 0xA0F780（"Executed: " 唯一引用），但它开头的参数是 rcx 字符串、rdx 未使用，
     // 与 hook_console 的 (self, std::string*, flag) 是否一致**未验**；读错指针会在游戏线程里崩。
     // 先不装，签名确认后再开（见 notes/mewgenics/1.2-hooks.md）。
-    // hCon = g_mj.InstallHook(RVA_CONSOLE, 0, (void*)&hook_console, (void**)&g_consoleOrig, 100, OWNER);
+    // hCon = hc_install(RVA_CONSOLE, 0, (void*)&hook_console, (void**)&g_consoleOrig, 100, OWNER);
     logf("hook Console rva=0x%llX skipped (signature unverified)", (unsigned long long)RVA_CONSOLE);
 #if 0   // EquipHandler / ClassChooser：1.2 RVA 未定/未验（见 notes/mewgenics/1.2-hooks.md）
     int hEH = install_verified("hEH", 0x30A050, (void*)&hook_equip_handler, (void**)&g_equipHandlerOrig);
@@ -7726,7 +10455,7 @@ static DWORD WINAPI init_thread(LPVOID) {
     int hCI = 0; (void)hCI;
     int hCL = install_verified("hCL", RVA_SELECTCAT, (void*)&hook_cat_list, (void**)&g_listOrig);
     // 屏幕→家园世界坐标 hook 撤掉（主菜单也走 0x995290，hook 破坏主菜单鼠标）。
-    // int hSTW = g_mj.InstallHook(0x995290, 0, (void*)&hook_stw, (void**)&g_stwOrig, 10, OWNER);
+    // int hSTW = hc_install(0x995290, 0, (void*)&hook_stw, (void**)&g_stwOrig, 10, OWNER);
     // logf("hook ScreenToWorld rva=0x995290 ok=%d", hSTW);
     // House::update（House 专用，主菜单不调）：hook 后读 this+0x88 = 悬停房间。
     // 2026-12-04：新版 buildid 27136843 进家园崩，二分用 run\no_househook.flag 跳过这两个 hook。
@@ -7838,7 +10567,7 @@ static DWORD WINAPI init_thread(LPVOID) {
     int hClick80 = install_verified("hClick80", 0x9A0080, (void*)&hook_9a0080, (void**)&g_9a0080Orig);
     logf("hook slot confirm=%d trans=%d update=%d inputmgr=%d click870=%d click80=%d", hSlotC, hSlotT, hSlotU, hInputMgr, hClick870, hClick80);
     // 2026-12-03：0xF1C80 不能 hook（SEH/inline 栈布局，实测崩溃）——暂时不装。
-    // int hOP = g_mj.InstallHook(RVA_SELECTCAT_OPEN, 0, (void*)&hook_open, (void**)&g_openOrig, 100, OWNER);
+    // int hOP = hc_install(RVA_SELECTCAT_OPEN, 0, (void*)&hook_open, (void**)&g_openOrig, 100, OWNER);
     // logf("hook Open(1.2) rva=0x%llX ok=%d", (unsigned long long)RVA_SELECTCAT_OPEN, hOP);
     // 0x2E24D0 的签名没验证过（参数个数是猜的），hook 它可能破坏栈——先不装。
     // V1 边界：启动先记一次 rogue 全局状态基线（g_rsTick=29 让下一次轮询立即执行）

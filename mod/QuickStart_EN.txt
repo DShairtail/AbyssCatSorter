@@ -1,5 +1,9 @@
 Abyss Cat Sorter — Quick Start
 
+(Optional) Prerequisite — Mewjector: if installed (game folder has version.dll + chainloader.ini) the mod
+chains through it and coexists with other Mewjector mods (RogueMode etc.); if not, the DLL's built-in hook
+engine is used. You don't need to install Mewjector just for this mod.
+
 1. Run AbyssCatSorter-<version>\AbyssCatSorter\install.bat (no installer exe needed) and wait for the install to finish.
    It copies the mod into <game folder>\mewobs_mod\AbyssCatSorter\
    (game folder: Steam → Library → Mewgenics → right-click → Manage → Browse local files).

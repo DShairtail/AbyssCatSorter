@@ -6,6 +6,19 @@
 
 ---
 
+## 前置：Mewjector（可选）
+
+本 mod **不强制要求 Mewjector**。
+
+- 装了（游戏目录里有 `version.dll` + `chainloader.ini`，即 Mewjector v3）→ 走它的链式 hook，能和 RogueMode 等其他 mod 共存；
+- 没装 → dll 内置的 hook 引擎（MinHook）直接工作，功能一样，只是不和别的 Mewjector mod 叠加。
+
+如果你已经在玩其他 Mewgenics mod，通常已经有 Mewjector（Nexus mod 218）；没有也不用特意装。
+判断实际用了哪条：看 `游戏目录\mewobs_mod\AbyssCatSorter\run\mewobs.log` 里的
+`init begin ... backend=mewjector` 或 `backend=internal(minhook)`。
+
+---
+
 ## 快速开始
 
 **第一次**：双击 `install.bat`（不需要安装器 exe）→ 双击 `launch.bat`（中文界面）或 `launch_EN.bat`（英文界面）→ 按 `1`。

@@ -6,6 +6,22 @@ Chinese docs: [README.md](README.md)
 
 ---
 
+## Prerequisite: Mewjector (optional)
+
+This mod **does not require Mewjector**.
+
+- If installed (game folder has `version.dll` + `chainloader.ini`, i.e. Mewjector v3) → hooks are chained
+  through it, so the mod coexists with other Mewjector mods (RogueMode etc.);
+- If not → the DLL uses its built-in hook engine (MinHook); same features, it just doesn't layer with
+  other Mewjector mods.
+
+If you already run other Mewgenics mods you probably have Mewjector (Nexus mod 218); you don't need to
+install it just for this mod. Which path was used is printed at startup:
+`init begin ... backend=mewjector` or `backend=internal(minhook)` in
+`<game>\mewobs_mod\AbyssCatSorter\run\mewobs.log`.
+
+---
+
 ## Quick start
 
 **First time**: run `install.bat` (no installer exe needed), then `launch.bat` (Chinese UI) or `launch_EN.bat` (English UI), press `1`.

@@ -2054,6 +2054,37 @@ static void draw_test_panel() {
 // 2026-12-04：draw_settings_window 移到 ui_settings.cpp（声明见 overlay_state.h）。
 
 // --- 每帧渲染 -----------------------------------------------------------------
+
+// 2026-12-11：probe.cpp 的托管状态机接口（战斗托管面板用；快照由游戏线程维护）
+extern int  host_ui_count();
+extern int  host_ui_get(int i, char* name, int cap, int* hp, int* mhp, int* hosted, int* inlist);
+extern int  host_ui_get_auto();
+extern void host_ui_set_auto(int on);
+extern void host_ui_toggle_name(const char* name);
+
+// 战斗托管面板（简化版）：一个总开关 + 每只猫一个勾选（= 名单，勾上即托管）。
+static void draw_host_panel() {
+    int n = host_ui_count();
+    if (n <= 0) return;
+    ImGui::SetNextWindowPos(ImVec2(30, 430), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(T("战斗托管"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { ImGui::End(); return; }
+    bool autoOn = host_ui_get_auto() != 0;
+    if (ImGui::Checkbox(T("开启托管"), &autoOn)) host_ui_set_auto(autoOn ? 1 : 0);
+    ImGui::Separator();
+    for (int i = 0; i < n; ++i) {
+        char nm[64] = {0};
+        int hp = 0, mhp = 0, hosted = 0, inlist = 0;
+        if (!host_ui_get(i, nm, sizeof(nm), &hp, &mhp, &hosted, &inlist)) continue;
+        ImGui::PushID(i);
+        bool l = inlist != 0;
+        if (ImGui::Checkbox(nm, &l)) host_ui_toggle_name(nm);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%d/%d", hp, mhp);
+        ImGui::PopID();
+    }
+    ImGui::End();
+}
+
 static void render_frame() {
     // 2026-12-08：字体缩放请求在帧边界应用（上一帧已 Render 完，NewFrame 之前是安全点）。
     if (InterlockedExchange(&g_pendingScaleSet, 0)) apply_ui_scale(g_pendingScale);
@@ -2090,7 +2121,7 @@ static void render_frame() {
         f8_prev = f8_now;
     }
     if ((g_frames % 120) == 1) house_view_refresh();   // 每 2 秒请求一次数据刷新（游戏线程重建）
-    if (g_visible) { draw_test_panel(); draw_settings_window(); } else g_panelShown = false;
+    if (g_visible) { draw_test_panel(); draw_settings_window(); draw_host_panel(); } else g_panelShown = false;
     ImGui::Render();
 
     int vp[4] = {0, 0, 0, 0};

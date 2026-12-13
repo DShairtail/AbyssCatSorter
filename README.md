@@ -19,6 +19,7 @@ Mewgenics. Single-player tool, runs locally, no network access, no telemetry.
 - Windows 10/11, Mewgenics installed via Steam
 - Visual Studio 2022 (MSVC x64) to build the DLL
 - Dear ImGui 1.92.3 (vendored in `third_party/imgui`)
+- MinHook (vendored in `third_party/minhook`, BSD-2-Clause) — used only when Mewjector is absent
 
 ## Build
 
@@ -30,7 +31,7 @@ Mewgenics. Single-player tool, runs locally, no network access, no telemetry.
 build.cmd
 ```
 
-It compiles `src/*.cpp` + `third_party/imgui` and writes `build\mewobs.dll`.
+It compiles `src/*.cpp` + `third_party/imgui` + `third_party/minhook` and writes `build\mewobs.dll`.
 
 Release packaging (optional): rename the built DLL to `AbyssCatSorter.dll`, put it in a
 mod folder together with the scripts from `mod\` and a portable Python runtime, and ship
@@ -39,8 +40,9 @@ above + the launcher scripts + a portable Python runtime (used only to read the 
 
 ## Layout
 
-- `src/` — DLL sources (overlay UI, house data readers, filters, sets)
+- `src/` — DLL sources (overlay UI, house data readers, filters, sets, `hook_compat.*` hook backend)
 - `third_party/imgui/` — Dear ImGui (MIT; see `third_party/imgui/LICENSE.txt`)
+- `third_party/minhook/` — MinHook (BSD-2-Clause; see `third_party/minhook/LICENSE.txt`)
 - `mod/` — launcher / installer scripts (PowerShell + Python), bat entry points
 - `build.cmd` — MSVC build script
 
@@ -49,6 +51,12 @@ above + the launcher scripts + a portable Python runtime (used only to read the 
 The DLL hooks the game's rendering entry point at runtime (IAT hook on `Gdi32!SwapBuffers`)
 and renders an ImGui overlay. Game function addresses are located with byte-pattern
 scanning at startup; no game code or assets are redistributed.
+
+Game-function hooks go through `src/hook_compat.*`: if **Mewjector v3** is installed
+(`version.dll` with the `MJ_*` exports), hooks are chained through it (priority 100, so we
+coexist with other Mewjector mods); otherwise an embedded **MinHook** patches the targets
+directly. The startup log says which backend was used (`backend=mewjector` or
+`backend=internal(minhook)`).
 
 ## License
 

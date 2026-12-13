@@ -1,6 +1,6 @@
 # Abyss Cat Sorter — Mewgenics Home Cat Filter & Sorter
 
-Press **F8** in your home screen to open the panel: filter and sort cats by stats, actives, passives, disorders and mutations; multi-select; open cat drawers; move groups between rooms.
+The panel shows by default when you enter the house (press **F8** to show/hide it): filter and sort cats by stats, actives, passives, disorders and mutations; multi-select; open cat drawers; move groups between rooms.
 
 Chinese docs: [README.md](README.md)
 

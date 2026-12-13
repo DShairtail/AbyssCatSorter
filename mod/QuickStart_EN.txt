@@ -8,7 +8,7 @@ engine is used. You don't need to install Mewjector just for this mod.
    It copies the mod into <game folder>\mewobs_mod\AbyssCatSorter\
    (game folder: Steam → Library → Mewgenics → right-click → Manage → Browse local files).
 2. Run <game folder>\mewobs_mod\AbyssCatSorter\launch.bat (Chinese UI) or launch_EN.bat (English UI) and press 1.
-3. Press F8 in your home screen to open the panel.
+3. Enter the house — the panel shows by default (press F8 to show/hide it).
 
 Uninstall: run uninstall.bat inside <game folder>\mewobs_mod\AbyssCatSorter\ (or in the package).
 It deletes only mewobs_mod\AbyssCatSorter and leaves other mods alone.

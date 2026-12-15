@@ -6,9 +6,9 @@
 
 param([string]$Action = "menu", [string]$Lang = "zh", [switch]$AllowUnknownBuild, [string]$GameDir = "")
 
-# 已知兼容的 1.2 buildid（2026-12-08 更新：beta 分支 27136843 → 27215874）
+# 已知兼容的 1.2 buildid（2026-12-15 更新：beta 分支 27215874 → 27388741）
 # 游戏更新后加一行；别退回单值比较——beta 分支 buildid 会变。
-$KnownBuilds = @("27136843", "27215874")
+$KnownBuilds = @("27136843", "27215874", "27388741")
 
 $ErrorActionPreference = "Stop"
 $Tools = $PSScriptRoot

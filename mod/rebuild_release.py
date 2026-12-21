@@ -15,20 +15,19 @@ PROBE = r'E:\dsh\common_work\mewgenics\code\probe'
 
 RUN_FILES = ['abilities_catalog.json', 'live_tables.json', 'mutation_stats.json']
 
-NEXUS_README = r'''# Abyss Cat Sorter — Nexus package (data + docs)
+NEXUS_README = r'''# Abyss Cat Sorter — Nexus package (guide only)
 
 This is the Nexus shell for Abyss Cat Sorter @VERSION@. Nexus' automated scanner
 quarantines native DLLs, so the playable package lives on GitHub.
-This archive contains only the in-game data tables and this guide — the DLL
-and the portable Python runtime are NOT included here.
+This archive contains only this guide and a VERSION file — no mod files, no DLL
+and no portable Python runtime. Everything needed to install is in the GitHub zip.
 
 ## 1. Get the full package (@VERSION@)
 
 https://github.com/DShairtail/AbyssCatSorter/releases/latest
 
 Download the latest release. The asset is AbyssCatSorter-@VERSION@.zip
-(if the release is newer than this shell, use that one — the shell's data
-is a snapshot of the same version).
+(if the release is newer, use that one).
 
 ## 2. Requirements
 
@@ -64,8 +63,8 @@ this mod folder.
 
 # 中文说明
 
-这是 Nexus 壳包：只含游戏内数据表和说明。Nexus 的自动扫描会隔离 native DLL，
-所以 DLL 和便携 Python 放在 GitHub 的完整包里，不在这个压缩包内。
+这是 Nexus 壳包：只含这份安装说明和 VERSION，不含 mod 文件/DLL/便携 Python
+（它们都在 GitHub 的完整包里）。Nexus 的自动扫描会隔离 native DLL，所以壳包不放可执行文件。
 
 1. 从 https://github.com/DShairtail/AbyssCatSorter/releases/latest 下载最新完整包
    （AbyssCatSorter-@VERSION@.zip；如果 Release 上有更新的版本，用更新的）。
@@ -83,17 +82,14 @@ this mod folder.
 
 
 def build_nexus():
-    """只生成 Nexus 壳包：run 数据 / i18n / 说明 / VERSION，不含任何可执行类型。"""
-    out = os.path.join(MOD, 'release', f'AbyssCatSorter-{VERSION}-nexus')
-    main = os.path.join(out, 'AbyssCatSorter')
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(main, exist_ok=True)
+    """Nexus 壳包（2026-12-15 简化）：只含 INSTALL.txt + VERSION，不含任何可执行类型。
 
-    run = os.path.join(main, 'run')
-    os.makedirs(run, exist_ok=True)
-    for f in RUN_FILES:
-        shutil.copy(os.path.join(PROBE, 'run', f), os.path.join(run, f))
-    shutil.copytree(os.path.join(PROBE, 'run', 'i18n'), os.path.join(run, 'i18n'))
+    以前还拷 run/ 数据（三件 + i18n，约 900 KB 解压后 / 156 KB zip）；但没有 DLL/Python
+    的壳包用不了这些数据，玩家装的始终是 GitHub 完整包 → 全是死重，删掉。
+    """
+    out = os.path.join(MOD, 'release', f'AbyssCatSorter-{VERSION}-nexus')
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out, exist_ok=True)
 
     with open(os.path.join(out, 'INSTALL.txt'), 'w', encoding='utf-8') as fp:
         fp.write(NEXUS_README.replace('@VERSION@', VERSION))
